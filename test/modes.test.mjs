@@ -115,6 +115,33 @@ res = await action(r, { 'INPUT_CHECK-CODE': 'automatic' });
 t('when the push is refused: a clear warning naming the permission', !res.failed && /permissions: contents: write/.test(res.stdout), res.stdout.slice(-300));
 t('and it still reports the outdated passport rather than going quiet', /Passport out of date — version/.test(res.stdout));
 
+// Audit NB-GUIDE-E2E-01: an existing broad promise, a second AI provider, and what a clean result says.
+function project(extra, pkg, ignore) {
+  const root = mkdtempSync(join(tmpdir(), 'modes-'));
+  const work = join(root, 'work');
+  execFileSync('git', ['init', '-q', '-b', 'main', work]);
+  const decl = { provenance: '0.2', name: 'A', description: 'B', version: '1.0.0', provenance_id: 'provenance:domain:agent.example.com', ...extra, identity: { public_key: publicKey, algorithm: 'ed25519' } };
+  decl.identity.signature = signDeclaration(privateKey, decl);
+  writeFileSync(join(work, 'PROVENANCE.yml'), YAML.stringify(decl));
+  writeFileSync(join(work, 'package.json'), JSON.stringify({ name: 'a', version: '1.0.0', dependencies: pkg }));
+  if (ignore) writeFileSync(join(work, '.provenance-ignore'), ignore + '\n');
+  const event = join(root, 'event.json');
+  writeFileSync(event, JSON.stringify({ repository: { default_branch: 'main' } }));
+  return { root, work, event };
+}
+const broad = { capabilities: ['write:email'], constraints: ['no:write:external'] };
+res = await action(project(broad, { nodemailer: '6' }), { 'INPUT_CHECK-CODE': 'strict' });
+t('strict: an email sender promising "never write to external systems" fails', res.failed && /conflicts with the promise no:write:external/.test(res.stdout), res.stdout.slice(-400));
+res = await action(project(broad, { nodemailer: '6' }), {});
+t('warn: the same conflict is reported, not hidden', /conflicts with the promise no:write:external/.test(res.stdout), res.stdout.slice(-400));
+const anthropic = { model: { provider: 'anthropic' } };
+res = await action(project(anthropic, { '@anthropic-ai/sdk': '1', openai: '4' }), { 'INPUT_CHECK-CODE': 'strict' });
+t('strict: a second AI provider not yet reviewed fails', res.failed && /also uses openai/.test(res.stdout), res.stdout.slice(-400));
+res = await action(project(anthropic, { '@anthropic-ai/sdk': '1', openai: '4' }, 'model.provider:openai'), { 'INPUT_CHECK-CODE': 'strict' });
+t('strict: once that provider is reviewed and ignored, it passes', !res.failed, res.stdout.slice(-400));
+res = await action(project(anthropic, { '@anthropic-ai/sdk': '1' }), { 'INPUT_CHECK-CODE': 'strict' });
+t('a clean result says what it compared, not that the passport matches the project', !res.failed && /No difference found in what the check compares/.test(res.stdout) && !/matches the project/.test(res.stdout), res.stdout.slice(-400));
+
 server.close();
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

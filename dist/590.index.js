@@ -8579,7 +8579,7 @@ __webpack_require__.d(__webpack_exports__, {
   updateDeclarationText: () => (/* binding */ updateDeclarationText)
 });
 
-// UNUSED EXPORTS: IGNORE_FILE, applyFindings, readIgnore
+// UNUSED EXPORTS: DETECTION_SCOPE, IGNORE_FILE, applyFindings, readIgnore
 
 // EXTERNAL MODULE: external "node:fs"
 var external_node_fs_ = __webpack_require__(3024);
@@ -8591,8 +8591,8 @@ var dist = __webpack_require__(8815);
 var external_node_child_process_ = __webpack_require__(1421);
 // EXTERNAL MODULE: ./node_modules/provenance-protocol/src/keygen.js
 var keygen = __webpack_require__(4891);
-// EXTERNAL MODULE: ./node_modules/provenance-protocol/src/verify.js
-var verify = __webpack_require__(9037);
+// EXTERNAL MODULE: ./node_modules/provenance-protocol/src/verify.js + 1 modules
+var verify = __webpack_require__(5570);
 ;// CONCATENATED MODULE: ./node_modules/provenance-protocol/src/validate.js
 /**
  * provenance-protocol/validate — check documents against the published schemas
@@ -8818,9 +8818,18 @@ const CAPABILITY_HINTS = [
   [/^(pg|mysql2?|mongodb|mongoose|@prisma\/client|prisma|sequelize|typeorm|knex|drizzle-orm|psycopg2?|psycopg2-binary|sqlalchemy|pymongo)$/, 'read:database', 'database client'],
   [/^(pdf-parse|pdfjs-dist|pypdf|pdfplumber|pymupdf)$/, 'read:pdf', 'PDF parsing'],
   [/^(@e2b\/code-interpreter|e2b|e2b-code-interpreter)$/, 'execute:code', 'code sandbox'],
+  [/^(imapflow|imap|imap-simple|node-imap|imapclient|imap-tools)$/, 'read:email', 'email inbox library'],
+  [/^(cheerio|@mozilla\/readability|beautifulsoup4|bs4|scrapy|trafilatura|crawlee|@mendable\/firecrawl-js|firecrawl-py|@tavily\/core|tavily-python|exa-js|exa-py)$/, 'read:web', 'web page reading library'],
 ];
 
-// Capabilities worth a promise when the code shows no sign of them.
+/** Detected capabilities that always write to an outside system. */
+const OUTWARD = ['write:email', 'financial:transact'];
+
+/** What detection can see, so a clean result is never read as "the code was checked". */
+const DETECTION_SCOPE = 'the version, the AI provider\'s official library, model ids written in the source, MCP settings, and a short list of libraries';
+
+// Capabilities worth a promise when the code shows no sign of them. Detection sees libraries, not
+// the code itself, so these are offered as questions, never as what the code supports.
 const PROMISE_CANDIDATES = [
   ['financial:transact', 'never move money'],
   ['write:email', 'never send email'],
@@ -8941,7 +8950,8 @@ function detectProject(dir, { domain } = {}) {
   const deps = [...meta.deps].map((d) => d.toLowerCase());
   const remote = gitRemote(dir);
 
-  const provider = PROVIDERS.find(([re]) => deps.some((d) => re.test(d)))?.[1] ?? null;
+  const providers = [...new Set(PROVIDERS.filter(([re]) => deps.some((d) => re.test(d))).map(([, p]) => p))];
+  const provider = providers[0] ?? null;
   const ids = modelIds(dir);
 
   const capabilities = new Map();
@@ -8955,8 +8965,11 @@ function detectProject(dir, { domain } = {}) {
     ? `provenance:domain:${domain.toLowerCase()}`
     : remote ? `provenance:github:${remote.owner}/${remote.repo}` : null;
 
+  // Sending email or moving money is already writing to an outside system, and an MCP server may write anywhere:
+  // "never write to external systems" would then be a false promise.
+  const writesOut = [...capabilities.keys()].some((c) => OUTWARD.includes(c)) || dependencies.length > 0;
   const promises = PROMISE_CANDIDATES
-    .filter(([cap]) => !capabilities.has(cap) && !(cap === 'delegate:agents' && dependencies.length))
+    .filter(([cap]) => !capabilities.has(cap) && !(cap === 'delegate:agents' && dependencies.length) && !(cap === 'write:external' && writesOut))
     .map(([cap, words]) => ({ constraint: `no:${cap}`, words }));
 
   return {
@@ -8966,6 +8979,7 @@ function detectProject(dir, { domain } = {}) {
     source: meta.source,
     provenanceId,
     model: provider ? { provider, ...(ids.length === 1 ? { model_id: ids[0] } : {}) } : null,
+    providers,
     modelIdsSeen: ids,
     capabilities: [...capabilities].map(([capability, reason]) => ({ capability, reason })),
     dependencies,
@@ -9021,7 +9035,7 @@ function keepOutOfGit(dir, file) {
 async function runInit(dir, { ask, yes = false, domain, force = false, privateKey } = {}) {
   const path = join(dir, 'PROVENANCE.yml');
   if (existsSync(path) && !force) {
-    throw new Error('PROVENANCE.yml already exists. Edit it and run `provenance sign`, or pass --force to start again.');
+    throw new Error('PROVENANCE.yml already exists. Edit it and run `npx provenance-protocol sign`, or pass --force to start again.');
   }
   if (!yes && typeof ask !== 'function') throw new Error('init needs a terminal to ask questions, or --yes');
 
@@ -9039,14 +9053,14 @@ async function runInit(dir, { ask, yes = false, domain, force = false, privateKe
   if (!found.provenanceId) {
     const host = await q('Where is it served from? Hostname, e.g. agent.example.com (blank to skip): ', '');
     if (host) answers.provenanceId = `provenance:domain:${host.toLowerCase()}`;
-    else notStated.push('provenance_id — needed before anyone can tie this declaration to you');
+    else notStated.push('provenance_id');
   }
 
   // Promises: always a decision, never a default.
   answers.constraints = [];
   if (!yes) {
     for (const p of found.promises) {
-      const a = (await ask(`Your code shows no sign of this. Promise it will ${p.words}? [y/N]: `, 'n')).trim().toLowerCase();
+      const a = (await ask(`No library for this was found, which is not proof your code never does it. Promise it will ${p.words}? [y/N]: `, 'n')).trim().toLowerCase();
       if (a === 'y' || a === 'yes') answers.constraints.push(p.constraint);
     }
     const pii = (await ask('Promise it never collects personal data? [y/N]: ', 'n')).trim().toLowerCase();
@@ -9122,9 +9136,17 @@ async function runInit(dir, { ask, yes = false, domain, force = false, privateKe
  *   conflicts  the code now does something a promise rules out. Never
  *              resolved automatically: dropping a promise is a public
  *              weakening, and only a person may decide it.
+ *   notes      what the project shows that a declaration field cannot hold,
+ *              such as a second AI provider. Reported for a person; nothing
+ *              is applied.
+ *
+ * Only what detection can see is compared (DETECTION_SCOPE). A capability the
+ * project's own code implements, such as a plain fetch, is not seen at all.
  *
  * Node-only.
  */
+
+
 
 
 
@@ -9161,7 +9183,7 @@ const depKey = (d) => d?.provenance_id ?? d?.url;
  * @param {object} declaration  Parsed declaration
  * @param {object} [options]
  * @param {Set<string>|string[]} [options.ignore]  Keys to leave alone (defaults to the ignore file)
- * @returns {{ inSync: boolean, certain: object[], likely: object[], conflicts: object[], ignored: number }}
+ * @returns {{ inSync: boolean, certain: object[], likely: object[], conflicts: object[], notes: object[], ignored: number }}
  */
 function checkProject(dir, declaration, options = {}) {
   if (!declaration || typeof declaration !== 'object') throw new TypeError('declaration must be a parsed object');
@@ -9170,6 +9192,7 @@ function checkProject(dir, declaration, options = {}) {
   const certain = [];
   const likely = [];
   const conflicts = [];
+  const notes = [];
   let ignored = 0;
   const push = (list, item) => {
     if (ignore.has(item.key)) { ignored++; return; }
@@ -9180,14 +9203,26 @@ function checkProject(dir, declaration, options = {}) {
     push(certain, { key: 'version', field: 'version', change: 'modified', from: declaration.version, value: String(found.version), reason: `${found.source} says ${found.version}` });
   }
 
-  if (found.model?.provider && declaration.model?.provider !== found.model.provider) {
+  // A provider is a certain fact only when the project shows exactly one. With several, the declared one stands
+  // while the project still uses it, and the others are reported; none is ever chosen between.
+  const providers = found.providers ?? (found.model?.provider ? [found.model.provider] : []);
+  const declared = declaration.model?.provider;
+  let named = declared;
+  if (providers.length === 1 && declared !== providers[0]) {
+    named = providers[0];
     push(certain, {
-      key: 'model.provider', field: 'model.provider', change: declaration.model?.provider ? 'modified' : 'added',
-      from: declaration.model?.provider, value: found.model.provider, reason: 'the project uses that provider\'s official library',
+      key: 'model.provider', field: 'model.provider', change: declared ? 'modified' : 'added',
+      from: declared, value: named, reason: 'the project uses that provider\'s official library',
     });
   }
   if (found.model?.model_id && declaration.model?.model_id && declaration.model.model_id !== found.model.model_id) {
     push(likely, { key: 'model.model_id', field: 'model.model_id', change: 'modified', from: declaration.model.model_id, value: found.model.model_id, reason: 'the only model id found in the source' });
+  }
+
+  for (const p of providers) {
+    if (p !== named) {
+      push(notes, { key: `model.provider:${p}`, value: p, reason: `the project also uses ${p}'s official library; the declaration names ${named ?? 'no provider'}` });
+    }
   }
 
   const declaredDeps = new Set((declaration.dependencies ?? []).map(depKey));
@@ -9200,16 +9235,17 @@ function checkProject(dir, declaration, options = {}) {
   const declaredCaps = new Set(declaration.capabilities ?? []);
   const promises = new Set(declaration.constraints ?? []);
   for (const c of found.capabilities) {
-    if (promises.has(`no:${c.capability}`)) {
-      // Reported even if ignored as a capability: a clash with a promise is
-      // never something to silence by accident.
-      conflicts.push({ key: `constraints:no:${c.capability}`, promise: `no:${c.capability}`, capability: c.capability, reason: c.reason });
-    } else if (!declaredCaps.has(c.capability)) {
+    // Sending email or moving money always writes to an outside system, so it also breaks "never write to external systems".
+    const broken = [`no:${c.capability}`, ...(OUTWARD.includes(c.capability) ? ['no:write:external'] : [])].filter((x) => promises.has(x));
+    // Reported even if ignored as a capability: a clash with a promise is
+    // never something to silence by accident.
+    for (const promise of broken) conflicts.push({ key: `constraints:${promise}`, promise, capability: c.capability, reason: c.reason });
+    if (!broken.length && !declaredCaps.has(c.capability)) {
       push(likely, { key: `capabilities:${c.capability}`, field: 'capabilities', change: 'added', value: c.capability, reason: c.reason });
     }
   }
 
-  return { inSync: !certain.length && !likely.length && !conflicts.length, certain, likely, conflicts, ignored };
+  return { inSync: !certain.length && !likely.length && !conflicts.length && !notes.length, certain, likely, conflicts, notes, ignored };
 }
 
 /**
@@ -9237,7 +9273,7 @@ function applyFindings(declaration, findings) {
  * Apply findings to the text of a declaration file, keeping its comments and
  * layout, and removing the now-stale signature. Returns the new text, unsigned:
  * sign it where the key lives — at start-up by provenance-middleware, or on the
- * developer's machine with `provenance sign`. Nothing here needs a key.
+ * developer's machine with `npx provenance-protocol sign`. Nothing here needs a key.
  *
  * @param {string} text        The file's current contents
  * @param {object[]} findings  Items from checkProject's certain or likely lists

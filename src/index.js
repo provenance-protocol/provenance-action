@@ -350,8 +350,11 @@ async function checkCode(parsed, filePath, mode) {
   const abs = path.resolve(filePath);
   const r = checkProject(path.dirname(abs), parsed);
   const conflicts = r.conflicts.map((c) => `Code conflicts with the promise ${c.promise} (${c.reason}). Change the code, or remove the promise yourself and re-sign.`);
-  const out = { conflicts, outstanding: r.certain.length + r.likely.length, errors: [] };
-  if (r.inSync) { core.info('✓ Passport matches the project'); return out; }
+  const notes = r.notes ?? [];
+  const out = { conflicts, outstanding: r.certain.length + r.likely.length + notes.length, errors: [] };
+  // A clean result covers only what the check compares; the project's own code is not read.
+  if (r.inSync) { core.info('✓ No difference found in what the check compares (libraries, AI provider, MCP settings, version). Capabilities your own code adds by hand are not seen.'); return out; }
+  for (const n of notes) core.warning(`Please review — ${n.reason}. A declaration names one provider; list "${n.key}" in .provenance-ignore once reviewed.`);
 
   const warnAll = () => {
     for (const f of r.certain) core.warning(`Passport out of date — ${describeFinding(f)}. Run: npx provenance-protocol check --update`);

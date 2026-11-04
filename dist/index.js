@@ -31998,7 +31998,7 @@ async function verifyIdentity(parsed, { checkRepository }) {
 
   // The verifier is ESM; this action is CommonJS. A dynamic import is bundled
   // as an async chunk, so dist/ still runs standalone with no node_modules.
-  const { verifyDeclaration, checkLocation } = await __nccwpck_require__.e(/* import() */ 37).then(__nccwpck_require__.bind(__nccwpck_require__, 9037));
+  const { verifyDeclaration, checkLocation } = await __nccwpck_require__.e(/* import() */ 570).then(__nccwpck_require__.bind(__nccwpck_require__, 5570));
 
   if (parsed.identity && parsed.identity.signature) {
     const result = await verifyDeclaration(parsed);
@@ -32049,7 +32049,7 @@ async function verifyIdentity(parsed, { checkRepository }) {
  * one that was never configured.
  */
 async function releaseNotice(parsed, privateKey) {
-  const { keyFingerprint, declarationDigest } = await __nccwpck_require__.e(/* import() */ 37).then(__nccwpck_require__.bind(__nccwpck_require__, 9037));
+  const { keyFingerprint, declarationDigest } = await __nccwpck_require__.e(/* import() */ 570).then(__nccwpck_require__.bind(__nccwpck_require__, 5570));
   const { signNotice } = await __nccwpck_require__.e(/* import() */ 891).then(__nccwpck_require__.bind(__nccwpck_require__, 4891));
   const { createPrivateKey, createPublicKey } = __nccwpck_require__(6982);
 
@@ -32182,12 +32182,15 @@ async function githubApi(method, route, body) {
  *   strict     fail the build while anything is outstanding
  */
 async function checkCode(parsed, filePath, mode) {
-  const { checkProject, updateDeclarationText } = await Promise.all(/* import() */[__nccwpck_require__.e(37), __nccwpck_require__.e(590)]).then(__nccwpck_require__.bind(__nccwpck_require__, 9590));
+  const { checkProject, updateDeclarationText } = await Promise.all(/* import() */[__nccwpck_require__.e(570), __nccwpck_require__.e(590)]).then(__nccwpck_require__.bind(__nccwpck_require__, 9590));
   const abs = path.resolve(filePath);
   const r = checkProject(path.dirname(abs), parsed);
   const conflicts = r.conflicts.map((c) => `Code conflicts with the promise ${c.promise} (${c.reason}). Change the code, or remove the promise yourself and re-sign.`);
-  const out = { conflicts, outstanding: r.certain.length + r.likely.length, errors: [] };
-  if (r.inSync) { core.info('✓ Passport matches the project'); return out; }
+  const notes = r.notes ?? [];
+  const out = { conflicts, outstanding: r.certain.length + r.likely.length + notes.length, errors: [] };
+  // A clean result covers only what the check compares; the project's own code is not read.
+  if (r.inSync) { core.info('✓ No difference found in what the check compares (libraries, AI provider, MCP settings, version). Capabilities your own code adds by hand are not seen.'); return out; }
+  for (const n of notes) core.warning(`Please review — ${n.reason}. A declaration names one provider; list "${n.key}" in .provenance-ignore once reviewed.`);
 
   const warnAll = () => {
     for (const f of r.certain) core.warning(`Passport out of date — ${describeFinding(f)}. Run: npx provenance-protocol check --update`);
