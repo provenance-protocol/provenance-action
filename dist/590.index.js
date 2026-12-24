@@ -9436,29 +9436,32 @@ function signRevocation(privateKeyBase64, provenanceId) {
 }
 
 /**
- * Generate a second key: ML-DSA-65, used beside the first one, never instead of it.
+ * Generate a second key: ML-DSA (FIPS 204), used beside the first one, never instead of it.
  * Needs Node 24.6 or later; throws SecondKeyUnavailable otherwise.
  *
- * @returns {{ publicKey: string, privateKey: string }}
+ * @param {'ml-dsa-65'|'ml-dsa-87'} [algorithm]  Leave it out for the one new keys are made with
+ * @returns {{ algorithm: string, publicKey: string, privateKey: string }}
  *   publicKey  — base64 SPKI DER. Goes in identity.second_key.public_key
  *   privateKey — base64 PKCS8 DER holding the 32-byte seed. Store as PROVENANCE_SECOND_PRIVATE_KEY
  */
-function generateSecondKeyPair() {
+function generateSecondKeyPair(algorithm = SECOND_KEY_ALGORITHM) {
+  if (!isSecondMethod(algorithm)) throw new Error(`Not a method a second key can have: ${algorithm}`);
   if (!canSignSecond()) throw new SecondKeyUnavailable('sign');
-  const pkcs8 = pkcs8FromSeed(randomBytes(32));
-  return { publicKey: secondPublicFromPrivate(pkcs8), privateKey: Buffer.from(pkcs8).toString('base64') };
+  const pkcs8 = pkcs8FromSeed(randomBytes(32), algorithm);
+  return { algorithm, publicKey: secondPublicFromPrivate(pkcs8), privateKey: Buffer.from(pkcs8).toString('base64') };
 }
 
 /**
  * The public half of a private key of either kind, as base64 SPKI DER.
  * @param {string} privateKeyBase64
- * @returns {{ algorithm: 'ed25519'|'ml-dsa-65', publicKey: string, fingerprint: string }}
+ * @returns {{ algorithm: 'ed25519'|'ml-dsa-65'|'ml-dsa-87', publicKey: string, fingerprint: string }}
  */
 function publicKeyOf(privateKeyBase64) {
   const der = Buffer.from(String(privateKeyBase64), 'base64');
   let algorithm, publicKey;
-  if (isSecondPrivateKey(der)) {
-    algorithm = SECOND_KEY_ALGORITHM;
+  const second = secondPrivateKeyMethod(der);
+  if (second) {
+    algorithm = second;
     publicKey = secondPublicFromPrivate(der);
   } else {
     let key;
@@ -9475,11 +9478,11 @@ function pair({ firstPrivateKey, secondPrivateKey }) {
   const first = publicKeyOf(firstPrivateKey);
   if (first.algorithm !== 'ed25519') throw new Error('The first key must be an Ed25519 key');
   const second = secondPrivateKey ? publicKeyOf(secondPrivateKey) : null;
-  if (second && second.algorithm !== SECOND_KEY_ALGORITHM) throw new Error('The second key must be an ML-DSA-65 key');
+  if (second && !isSecondMethod(second.algorithm)) throw new Error('The second key must be an ML-DSA key');
   return { first, second };
 }
 const omit = (o, ...keys) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
-const secondSignature = (second) => ({ algorithm: SECOND_KEY_ALGORITHM, key_fingerprint: second.fingerprint });
+const secondSignature = (second) => ({ algorithm: second.algorithm, key_fingerprint: second.fingerprint });
 
 /**
  * Sign a whole declaration with every key it has, and return it signed.
@@ -9499,7 +9502,7 @@ function signDeclarationWith(keys, declaration) {
     const d = { ...declaration, identity };
     return { ...d, identity: { ...identity, signature: _sign(keys.firstPrivateKey, declarationSigningPayload(d)) } };
   }
-  const d = { ...declaration, provenance: '0.4', identity: { ...identity, second_key: { algorithm: SECOND_KEY_ALGORITHM, public_key: second.publicKey } } };
+  const d = { ...declaration, provenance: '0.4', identity: { ...identity, second_key: { algorithm: second.algorithm, public_key: second.publicKey } } };
   const payload = declarationSigningPayload(d);
   return { ...d, identity: { ...identity, signature: _sign(keys.firstPrivateKey, payload), second_key: { ...d.identity.second_key, signature: _sign(keys.secondPrivateKey, payload) } } };
 }
@@ -9564,7 +9567,7 @@ function finish(keys, document, payload, second) {
 
 function _sign(privateKeyBase64, message) {
   const der = Buffer.from(privateKeyBase64, 'base64');
-  if ((0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .isSecondPrivateKey */ .RL)(der)) return (0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .signSecond */ .GW)(der, Buffer.from(message, 'utf8'));
+  if ((0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .secondPrivateKeyMethod */ .Q6)(der)) return (0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .signSecond */ .GW)(der, Buffer.from(message, 'utf8'));
   const privateKey = (0,crypto__WEBPACK_IMPORTED_MODULE_0__.createPrivateKey)({
     key: Buffer.from(privateKeyBase64, 'base64'),
     format: 'der',

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stringify } from 'yaml';
 import { canSignSecond, generateProvenanceKeyPair, generateSecondKeyPair, signDeclarationWith } from 'provenance-protocol/keygen';
+import { SECOND_KEY_ALGORITHMS } from 'provenance-protocol/verify';
 
 let passed = 0, failed = 0;
 const t = (name, ok, why = '') => { if (ok) passed++; else { failed++; console.log(`FAIL ${name}  ${String(why).slice(-500)}`); } };
@@ -22,8 +23,11 @@ const base = { provenance: '0.2', name: 'Agent', description: 'Does things.', pr
 const a = generateProvenanceKeyPair(), one = signDeclarationWith({ firstPrivateKey: a.privateKey }, base);
 let r = run({ ...one, provenance: '0.9' }); t('a newer format: said, not called invalid', !r.failed && r.output('signature') === 'unchecked' && /could not be checked/.test(r.log) && !/does not verify/.test(r.log), r.log);
 r = run({ ...one, provenance: '0.9' }, { 'INPUT_REQUIRE-SIGNATURE': 'true' }); t('…and it fails a build that requires a signature', r.failed, r.log);
-if (native) {
-  const b = generateSecondKeyPair(), two = signDeclarationWith({ firstPrivateKey: a.privateKey, secondPrivateKey: b.privateKey }, base);
+{ const later = { ...one, provenance: '0.4', identity: { ...one.identity, second_key: { algorithm: 'slh-dsa-128s', public_key: 'AAAA', signature: 'AAAA' } } };
+  r = run(later); t('a method it does not support: said, not called invalid', !r.failed && r.output('signature') === 'unchecked' && /slh-dsa-128s is not supported/.test(r.log) && !/does not verify/.test(r.log), r.log);
+  r = run(later, { 'INPUT_REQUIRE-SIGNATURE': 'true' }); t('…and it fails a build that requires a signature', r.failed, r.log); }
+if (native) for (const method of SECOND_KEY_ALGORITHMS) {
+  const b = generateSecondKeyPair(method), two = signDeclarationWith({ firstPrivateKey: a.privateKey, secondPrivateKey: b.privateKey }, base);
   r = run(two); t('two keys: both checked', !r.failed && r.output('signature') === 'declaration' && /both signatures verify/.test(r.log) && !/not known to this action/.test(r.log), r.log);
   r = run({ ...two, constraints: [] }); t('two keys, edited after signing: invalid', r.failed && r.output('signature') === 'invalid', r.log);
   const { signature: _s, ...half } = two.identity.second_key;

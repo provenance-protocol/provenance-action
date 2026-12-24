@@ -193,9 +193,10 @@
           "type": "string",
           "enum": [
             "ed25519",
-            "ml-dsa-65"
+            "ml-dsa-65",
+            "ml-dsa-87"
           ],
-          "description": "The first key's method: ed25519. ml-dsa-65 alone is accepted only by a checker that no longer relies on ed25519."
+          "description": "The first key's method: ed25519. An ML-DSA key alone is accepted only by a checker that no longer relies on ed25519."
         },
         "second_key": {
           "type": "object",
@@ -208,25 +209,66 @@
             "algorithm": {
               "type": "string",
               "enum": [
-                "ml-dsa-65"
+                "ml-dsa-65",
+                "ml-dsa-87"
               ]
             },
             "public_key": {
               "type": "string",
               "pattern": "^[A-Za-z0-9+/]+={0,2}$",
-              "minLength": 2632,
-              "maxLength": 2632,
-              "description": "Base64 of the ML-DSA-65 public key as SPKI DER (RFC 9881)."
+              "description": "Base64 of the ML-DSA public key as SPKI DER (RFC 9881): 1,974 bytes for ml-dsa-65, 2,614 for ml-dsa-87."
             },
             "signature": {
               "type": "string",
               "pattern": "^[A-Za-z0-9+/]+={0,2}$",
-              "minLength": 4412,
-              "maxLength": 4412,
-              "description": "Base64 of the raw 3,309-byte ML-DSA-65 signature (FIPS 204, pure, empty context) over the same bytes as the first signature."
+              "description": "Base64 of the raw ML-DSA signature (FIPS 204, pure, empty context) over the same bytes as the first signature: 3,309 bytes for ml-dsa-65, 4,627 for ml-dsa-87."
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "algorithm": {
+                    "const": "ml-dsa-65"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "signature": {
+                    "minLength": 4412,
+                    "maxLength": 4412
+                  },
+                  "public_key": {
+                    "minLength": 2632,
+                    "maxLength": 2632
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "algorithm": {
+                    "const": "ml-dsa-87"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "signature": {
+                    "minLength": 6172,
+                    "maxLength": 6172
+                  },
+                  "public_key": {
+                    "minLength": 3488,
+                    "maxLength": 3488
+                  }
+                }
+              }
+            }
+          ]
         }
       },
       "required": [

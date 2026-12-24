@@ -377,29 +377,32 @@ function signRevocation(privateKeyBase64, provenanceId) {
 }
 
 /**
- * Generate a second key: ML-DSA-65, used beside the first one, never instead of it.
+ * Generate a second key: ML-DSA (FIPS 204), used beside the first one, never instead of it.
  * Needs Node 24.6 or later; throws SecondKeyUnavailable otherwise.
  *
- * @returns {{ publicKey: string, privateKey: string }}
+ * @param {'ml-dsa-65'|'ml-dsa-87'} [algorithm]  Leave it out for the one new keys are made with
+ * @returns {{ algorithm: string, publicKey: string, privateKey: string }}
  *   publicKey  — base64 SPKI DER. Goes in identity.second_key.public_key
  *   privateKey — base64 PKCS8 DER holding the 32-byte seed. Store as PROVENANCE_SECOND_PRIVATE_KEY
  */
-function generateSecondKeyPair() {
+function generateSecondKeyPair(algorithm = SECOND_KEY_ALGORITHM) {
+  if (!isSecondMethod(algorithm)) throw new Error(`Not a method a second key can have: ${algorithm}`);
   if (!canSignSecond()) throw new SecondKeyUnavailable('sign');
-  const pkcs8 = pkcs8FromSeed(randomBytes(32));
-  return { publicKey: secondPublicFromPrivate(pkcs8), privateKey: Buffer.from(pkcs8).toString('base64') };
+  const pkcs8 = pkcs8FromSeed(randomBytes(32), algorithm);
+  return { algorithm, publicKey: secondPublicFromPrivate(pkcs8), privateKey: Buffer.from(pkcs8).toString('base64') };
 }
 
 /**
  * The public half of a private key of either kind, as base64 SPKI DER.
  * @param {string} privateKeyBase64
- * @returns {{ algorithm: 'ed25519'|'ml-dsa-65', publicKey: string, fingerprint: string }}
+ * @returns {{ algorithm: 'ed25519'|'ml-dsa-65'|'ml-dsa-87', publicKey: string, fingerprint: string }}
  */
 function publicKeyOf(privateKeyBase64) {
   const der = Buffer.from(String(privateKeyBase64), 'base64');
   let algorithm, publicKey;
-  if (isSecondPrivateKey(der)) {
-    algorithm = SECOND_KEY_ALGORITHM;
+  const second = secondPrivateKeyMethod(der);
+  if (second) {
+    algorithm = second;
     publicKey = secondPublicFromPrivate(der);
   } else {
     let key;
@@ -416,11 +419,11 @@ function pair({ firstPrivateKey, secondPrivateKey }) {
   const first = publicKeyOf(firstPrivateKey);
   if (first.algorithm !== 'ed25519') throw new Error('The first key must be an Ed25519 key');
   const second = secondPrivateKey ? publicKeyOf(secondPrivateKey) : null;
-  if (second && second.algorithm !== SECOND_KEY_ALGORITHM) throw new Error('The second key must be an ML-DSA-65 key');
+  if (second && !isSecondMethod(second.algorithm)) throw new Error('The second key must be an ML-DSA key');
   return { first, second };
 }
 const omit = (o, ...keys) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
-const secondSignature = (second) => ({ algorithm: SECOND_KEY_ALGORITHM, key_fingerprint: second.fingerprint });
+const secondSignature = (second) => ({ algorithm: second.algorithm, key_fingerprint: second.fingerprint });
 
 /**
  * Sign a whole declaration with every key it has, and return it signed.
@@ -440,7 +443,7 @@ function signDeclarationWith(keys, declaration) {
     const d = { ...declaration, identity };
     return { ...d, identity: { ...identity, signature: _sign(keys.firstPrivateKey, declarationSigningPayload(d)) } };
   }
-  const d = { ...declaration, provenance: '0.4', identity: { ...identity, second_key: { algorithm: SECOND_KEY_ALGORITHM, public_key: second.publicKey } } };
+  const d = { ...declaration, provenance: '0.4', identity: { ...identity, second_key: { algorithm: second.algorithm, public_key: second.publicKey } } };
   const payload = declarationSigningPayload(d);
   return { ...d, identity: { ...identity, signature: _sign(keys.firstPrivateKey, payload), second_key: { ...d.identity.second_key, signature: _sign(keys.secondPrivateKey, payload) } } };
 }
@@ -505,7 +508,7 @@ function finish(keys, document, payload, second) {
 
 function _sign(privateKeyBase64, message) {
   const der = Buffer.from(privateKeyBase64, 'base64');
-  if ((0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .isSecondPrivateKey */ .RL)(der)) return (0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .signSecond */ .GW)(der, Buffer.from(message, 'utf8'));
+  if ((0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .secondPrivateKeyMethod */ .Q6)(der)) return (0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .signSecond */ .GW)(der, Buffer.from(message, 'utf8'));
   const privateKey = (0,crypto__WEBPACK_IMPORTED_MODULE_0__.createPrivateKey)({
     key: Buffer.from(privateKeyBase64, 'base64'),
     format: 'der',
@@ -653,31 +656,54 @@ function signNotice(privateKeyBase64, notice) {
 /* harmony export */   AP: () => (/* binding */ verifySecond),
 /* harmony export */   C$: () => (/* binding */ secondPublicKeyBytes),
 /* harmony export */   GW: () => (/* binding */ signSecond),
+/* harmony export */   Ij: () => (/* binding */ isSecondMethod),
 /* harmony export */   Iy: () => (/* binding */ SecondKeyUnavailable),
-/* harmony export */   Jr: () => (/* binding */ SECOND_KEY_ALGORITHM),
-/* harmony export */   RL: () => (/* binding */ isSecondPrivateKey)
+/* harmony export */   J8: () => (/* binding */ METHODS),
+/* harmony export */   Q6: () => (/* binding */ secondPrivateKeyMethod),
+/* harmony export */   Tj: () => (/* binding */ unsupportedMethod)
 /* harmony export */ });
-/* unused harmony exports encodeBase64, strictBase64, algorithmOf, rawPublicKey, spkiFromRaw, pkcs8FromSeed, canSignSecond, secondPublicFromPrivate, registerLibraryVerifier, secondKeyEngine */
+/* unused harmony exports SECOND_KEY_ALGORITHMS, SECOND_KEY_ALGORITHM, encodeBase64, strictBase64, algorithmOf, spkiFromRaw, pkcs8FromSeed, canSignSecond, secondPublicFromPrivate, registerLibraryVerifier, secondKeyEngine */
 /**
- * provenance-protocol — the second signature's algorithm, ML-DSA-65 (FIPS 204)
+ * provenance-protocol — the signature methods, and the second key's encodings
  *
- * Pure ML-DSA with an empty context. Public keys are SPKI DER (RFC 9881),
- * signatures are the raw 3,309 bytes. This module holds the encodings and finds
- * something able to compute: Node's own crypto (24.6 or later), or, for
- * checking only, a verifier registered by './second-key-library.js'.
+ * ML-DSA (FIPS 204) in its pure form with an empty context. Public keys are SPKI
+ * DER (RFC 9881), signatures the raw bytes. This module holds the table of
+ * methods, the encodings, and finds something able to compute: Node's own
+ * crypto (24.6 or later), or, for checking only, a verifier registered by
+ * './second-key-library.js'.
  *
  * It never signs with a library. Code that signs runs beside the first key.
  */
 
+const hex = (s) => Uint8Array.from(s.match(/../g), (x) => parseInt(x, 16));
+
+/**
+ * Every signature method this version supports, as in SPEC.md ("Signature
+ * methods"). A later method is a new row here and there, with test vectors.
+ */
+const METHODS = {
+  ed25519: { role: 'first' },
+  'ml-dsa-65': { role: 'second', name: 'ML-DSA-65', oid: '608648016503040312', publicKeyBytes: 1952, signatureBytes: 3309 },
+  'ml-dsa-87': { role: 'second', name: 'ML-DSA-87', oid: '608648016503040313', publicKeyBytes: 2592, signatureBytes: 4627 },
+};
+const SECOND_KEY_ALGORITHMS = Object.keys(METHODS).filter((m) => METHODS[m].role === 'second');
+
+/** What a new second key is made with. The one place that decides it: everything that reads accepts every row above. */
 const SECOND_KEY_ALGORITHM = 'ml-dsa-65';
 
-const hex = (s) => Uint8Array.from(s.match(/../g), (x) => parseInt(x, 16));
-/** SEQUENCE { SEQUENCE { OID 2.16.840.1.101.3.4.3.18 }, BIT STRING } */
-const SPKI_PREFIX = hex('308207b2300b0609608648016503040312038207a100');
-const PUBLIC_KEY_BYTES = 1952;
-const SIGNATURE_BYTES = 3309;
-/** PKCS8 holding the 32-byte seed only, the form RFC 9881 recommends. */
-const PKCS8_SEED_PREFIX = hex('3034020100300b060960864801650304031204228020');
+const isSecondMethod = (m) => SECOND_KEY_ALGORITHMS.includes(m);
+
+/** The first of these names that is a method name, but not of a method supported here; null when there is none. */
+const unsupportedMethod = (names) => names.find((m) => typeof m === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(m) && !(Object.hasOwn(METHODS, m))) ?? null;
+
+const two = (n) => n.toString(16).padStart(4, '0');
+for (const m of SECOND_KEY_ALGORITHMS) {
+  const r = METHODS[m];
+  /** SEQUENCE { SEQUENCE { OID }, BIT STRING } */
+  r.spki = hex(`3082${two(r.publicKeyBytes + 18)}300b0609${r.oid}0382${two(r.publicKeyBytes + 1)}00`);
+  /** PKCS8 holding the 32-byte seed only, the form RFC 9881 recommends. */
+  r.pkcs8 = hex(`3034020100300b0609${r.oid}04228020`);
+}
 const ED25519_SPKI_PREFIX = hex('302a300506032b6570032100');
 
 /** This computer has nothing that can compute ML-DSA. Not a verdict on any document. */
@@ -718,38 +744,39 @@ function strictBase64(value) {
   return bytes;
 }
 
-/** Which signature method a public key belongs to, read from the key itself; null when neither. */
+/** Which signature method a public key belongs to, read from the key itself; null when none known here. */
 function algorithmOf(publicKeyBase64) {
   let b;
   try { b = decode(String(publicKeyBase64).replace(/\s+/g, '')); } catch { return null; }
   if (b.length === ED25519_SPKI_PREFIX.length + 32 && startsWith(b, ED25519_SPKI_PREFIX)) return 'ed25519';
-  if (b.length === SPKI_PREFIX.length + PUBLIC_KEY_BYTES && startsWith(b, SPKI_PREFIX)) return SECOND_KEY_ALGORITHM;
-  return null;
+  return SECOND_KEY_ALGORITHMS.find((m) => isKeyOf(m, b)) ?? null;
 }
+const isKeyOf = (m, b) => b.length === METHODS[m].spki.length + METHODS[m].publicKeyBytes && startsWith(b, METHODS[m].spki);
 
-/** Throws unless this is an ML-DSA-65 public key in its one accepted encoding. */
-function secondPublicKeyBytes(publicKeyBase64) {
+/** Throws unless this is a public key of exactly this method, in its one accepted encoding. */
+function secondPublicKeyBytes(publicKeyBase64, method) {
   const b = strictBase64(publicKeyBase64);
-  if (b.length !== SPKI_PREFIX.length + PUBLIC_KEY_BYTES || !startsWith(b, SPKI_PREFIX)) throw new Error('not an ML-DSA-65 public key');
+  if (!isSecondMethod(method) || !isKeyOf(method, b)) throw new Error(`not an ${METHODS[method]?.name ?? 'ML-DSA'} public key`);
   return b;
 }
 
-const rawPublicKey = (spki) => spki.subarray(SPKI_PREFIX.length);
-const spkiFromRaw = (raw) => { const out = new Uint8Array(SPKI_PREFIX.length + raw.length); out.set(SPKI_PREFIX); out.set(raw, SPKI_PREFIX.length); return out; };
-const isSecondPrivateKey = (bytes) => bytes.length === PKCS8_SEED_PREFIX.length + 32 && startsWith(bytes, PKCS8_SEED_PREFIX);
-const pkcs8FromSeed = (seed) => { const out = new Uint8Array(PKCS8_SEED_PREFIX.length + 32); out.set(PKCS8_SEED_PREFIX); out.set(seed, PKCS8_SEED_PREFIX.length); return out; };
+const spkiFromRaw = (raw, method) => join(METHODS[method].spki, raw);
+/** The method of a second private key (PKCS8 DER holding the seed), or null when it is not one. */
+const secondPrivateKeyMethod = (bytes) => (bytes.length === 54 ? SECOND_KEY_ALGORITHMS.find((m) => startsWith(bytes, METHODS[m].pkcs8)) ?? null : null);
+const pkcs8FromSeed = (seed, method) => join(METHODS[method].pkcs8, seed);
+function join(a, b) { const out = new Uint8Array(a.length + b.length); out.set(a); out.set(b, a.length); return out; }
 
 // Reached without an import statement, so this file still loads in a browser.
 const nodeCrypto = () => { try { return globalThis.process?.getBuiltinModule?.('node:crypto') ?? null; } catch { return null; } };
 
 let native; // undefined until looked for
-/** Node's own ML-DSA, or null. Judged by what the runtime says the key is, not by a version number. */
+/** Node's own ML-DSA, or null. Judged by what the runtime says the keys are, not by a version number: all levels or none. */
 function builtIn() {
   if (native !== undefined) return native;
   const c = nodeCrypto();
   try {
-    const key = c.createPublicKey({ key: Buffer.from(spkiFromRaw(new Uint8Array(PUBLIC_KEY_BYTES))), format: 'der', type: 'spki' });
-    native = key.asymmetricKeyType === SECOND_KEY_ALGORITHM ? c : null;
+    native = SECOND_KEY_ALGORITHMS.every((m) =>
+      c.createPublicKey({ key: Buffer.from(spkiFromRaw(new Uint8Array(METHODS[m].publicKeyBytes), m)), format: 'der', type: 'spki' }).asymmetricKeyType === m) ? c : null;
   } catch { native = null; }
   return native;
 }
@@ -757,14 +784,14 @@ function builtIn() {
 /** Can this computer sign with a second key? Only Node's own code ever does (24.6 or later). */
 const canSignSecond = () => Boolean(builtIn());
 
-/** Sign with an ML-DSA-65 key (PKCS8 DER holding the seed). Hedged, as FIPS 204 prefers. */
+/** Sign with a second key (PKCS8 DER holding the seed). Hedged, as FIPS 204 prefers. */
 function signSecond(pkcs8, message) {
   const c = builtIn();
   if (!c) throw new SecondKeyUnavailable('sign');
   return encodeBase64(c.sign(null, message, c.createPrivateKey({ key: Buffer.from(pkcs8), format: 'der', type: 'pkcs8' })));
 }
 
-/** The public half of an ML-DSA-65 private key, as base64 SPKI DER. */
+/** The public half of a second private key, as base64 SPKI DER. */
 function secondPublicFromPrivate(pkcs8) {
   const c = builtIn();
   if (!c) throw new SecondKeyUnavailable('sign');
@@ -772,7 +799,7 @@ function secondPublicFromPrivate(pkcs8) {
 }
 
 let library = null;
-/** Used by './second-key-library.js'. Checking only: there is no way to register a signer. */
+/** Used by './second-key-library.js': (method, signature, message, raw public key) => boolean. Checking only: there is no way to register a signer. */
 function registerLibraryVerifier(verify) { library = verify; }
 
 /** What will check a second signature here: 'built-in', 'library', or null for nothing. */
@@ -781,21 +808,22 @@ function secondKeyEngine() {
 }
 
 /**
+ * @param {string} method  The method the document names. A key of another one never verifies.
  * @returns {boolean} whether the signature verifies. False for one of the wrong length or spelling.
  * @throws {SecondKeyUnavailable} when nothing here can compute it
  */
-function verifySecond(publicKeyBase64, signatureBase64, message) {
-  const spki = secondPublicKeyBytes(publicKeyBase64);
+function verifySecond(method, publicKeyBase64, signatureBase64, message) {
+  const spki = secondPublicKeyBytes(publicKeyBase64, method);
   let signature;
   try { signature = strictBase64(signatureBase64); } catch { return false; }
-  if (signature.length !== SIGNATURE_BYTES) return false;
+  if (signature.length !== METHODS[method].signatureBytes) return false;
   const c = builtIn();
   if (c) {
     const key = c.createPublicKey({ key: Buffer.from(spki), format: 'der', type: 'spki' });
     return c.verify(null, message, key, signature);
   }
   if (!library) throw new SecondKeyUnavailable('check');
-  return library(signature, message, rawPublicKey(spki));
+  return library(method, signature, message, spki.subarray(METHODS[method].spki.length));
 }
 
 

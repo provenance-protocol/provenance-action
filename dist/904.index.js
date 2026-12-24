@@ -258,31 +258,54 @@ function canonicalJson(value) {
 /* harmony export */   AP: () => (/* binding */ verifySecond),
 /* harmony export */   C$: () => (/* binding */ secondPublicKeyBytes),
 /* harmony export */   GW: () => (/* binding */ signSecond),
+/* harmony export */   Ij: () => (/* binding */ isSecondMethod),
 /* harmony export */   Iy: () => (/* binding */ SecondKeyUnavailable),
-/* harmony export */   Jr: () => (/* binding */ SECOND_KEY_ALGORITHM),
-/* harmony export */   RL: () => (/* binding */ isSecondPrivateKey)
+/* harmony export */   J8: () => (/* binding */ METHODS),
+/* harmony export */   Q6: () => (/* binding */ secondPrivateKeyMethod),
+/* harmony export */   Tj: () => (/* binding */ unsupportedMethod)
 /* harmony export */ });
-/* unused harmony exports encodeBase64, strictBase64, algorithmOf, rawPublicKey, spkiFromRaw, pkcs8FromSeed, canSignSecond, secondPublicFromPrivate, registerLibraryVerifier, secondKeyEngine */
+/* unused harmony exports SECOND_KEY_ALGORITHMS, SECOND_KEY_ALGORITHM, encodeBase64, strictBase64, algorithmOf, spkiFromRaw, pkcs8FromSeed, canSignSecond, secondPublicFromPrivate, registerLibraryVerifier, secondKeyEngine */
 /**
- * provenance-protocol — the second signature's algorithm, ML-DSA-65 (FIPS 204)
+ * provenance-protocol — the signature methods, and the second key's encodings
  *
- * Pure ML-DSA with an empty context. Public keys are SPKI DER (RFC 9881),
- * signatures are the raw 3,309 bytes. This module holds the encodings and finds
- * something able to compute: Node's own crypto (24.6 or later), or, for
- * checking only, a verifier registered by './second-key-library.js'.
+ * ML-DSA (FIPS 204) in its pure form with an empty context. Public keys are SPKI
+ * DER (RFC 9881), signatures the raw bytes. This module holds the table of
+ * methods, the encodings, and finds something able to compute: Node's own
+ * crypto (24.6 or later), or, for checking only, a verifier registered by
+ * './second-key-library.js'.
  *
  * It never signs with a library. Code that signs runs beside the first key.
  */
 
+const hex = (s) => Uint8Array.from(s.match(/../g), (x) => parseInt(x, 16));
+
+/**
+ * Every signature method this version supports, as in SPEC.md ("Signature
+ * methods"). A later method is a new row here and there, with test vectors.
+ */
+const METHODS = {
+  ed25519: { role: 'first' },
+  'ml-dsa-65': { role: 'second', name: 'ML-DSA-65', oid: '608648016503040312', publicKeyBytes: 1952, signatureBytes: 3309 },
+  'ml-dsa-87': { role: 'second', name: 'ML-DSA-87', oid: '608648016503040313', publicKeyBytes: 2592, signatureBytes: 4627 },
+};
+const SECOND_KEY_ALGORITHMS = Object.keys(METHODS).filter((m) => METHODS[m].role === 'second');
+
+/** What a new second key is made with. The one place that decides it: everything that reads accepts every row above. */
 const SECOND_KEY_ALGORITHM = 'ml-dsa-65';
 
-const hex = (s) => Uint8Array.from(s.match(/../g), (x) => parseInt(x, 16));
-/** SEQUENCE { SEQUENCE { OID 2.16.840.1.101.3.4.3.18 }, BIT STRING } */
-const SPKI_PREFIX = hex('308207b2300b0609608648016503040312038207a100');
-const PUBLIC_KEY_BYTES = 1952;
-const SIGNATURE_BYTES = 3309;
-/** PKCS8 holding the 32-byte seed only, the form RFC 9881 recommends. */
-const PKCS8_SEED_PREFIX = hex('3034020100300b060960864801650304031204228020');
+const isSecondMethod = (m) => SECOND_KEY_ALGORITHMS.includes(m);
+
+/** The first of these names that is a method name, but not of a method supported here; null when there is none. */
+const unsupportedMethod = (names) => names.find((m) => typeof m === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(m) && !(Object.hasOwn(METHODS, m))) ?? null;
+
+const two = (n) => n.toString(16).padStart(4, '0');
+for (const m of SECOND_KEY_ALGORITHMS) {
+  const r = METHODS[m];
+  /** SEQUENCE { SEQUENCE { OID }, BIT STRING } */
+  r.spki = hex(`3082${two(r.publicKeyBytes + 18)}300b0609${r.oid}0382${two(r.publicKeyBytes + 1)}00`);
+  /** PKCS8 holding the 32-byte seed only, the form RFC 9881 recommends. */
+  r.pkcs8 = hex(`3034020100300b0609${r.oid}04228020`);
+}
 const ED25519_SPKI_PREFIX = hex('302a300506032b6570032100');
 
 /** This computer has nothing that can compute ML-DSA. Not a verdict on any document. */
@@ -323,38 +346,39 @@ function strictBase64(value) {
   return bytes;
 }
 
-/** Which signature method a public key belongs to, read from the key itself; null when neither. */
+/** Which signature method a public key belongs to, read from the key itself; null when none known here. */
 function algorithmOf(publicKeyBase64) {
   let b;
   try { b = decode(String(publicKeyBase64).replace(/\s+/g, '')); } catch { return null; }
   if (b.length === ED25519_SPKI_PREFIX.length + 32 && startsWith(b, ED25519_SPKI_PREFIX)) return 'ed25519';
-  if (b.length === SPKI_PREFIX.length + PUBLIC_KEY_BYTES && startsWith(b, SPKI_PREFIX)) return SECOND_KEY_ALGORITHM;
-  return null;
+  return SECOND_KEY_ALGORITHMS.find((m) => isKeyOf(m, b)) ?? null;
 }
+const isKeyOf = (m, b) => b.length === METHODS[m].spki.length + METHODS[m].publicKeyBytes && startsWith(b, METHODS[m].spki);
 
-/** Throws unless this is an ML-DSA-65 public key in its one accepted encoding. */
-function secondPublicKeyBytes(publicKeyBase64) {
+/** Throws unless this is a public key of exactly this method, in its one accepted encoding. */
+function secondPublicKeyBytes(publicKeyBase64, method) {
   const b = strictBase64(publicKeyBase64);
-  if (b.length !== SPKI_PREFIX.length + PUBLIC_KEY_BYTES || !startsWith(b, SPKI_PREFIX)) throw new Error('not an ML-DSA-65 public key');
+  if (!isSecondMethod(method) || !isKeyOf(method, b)) throw new Error(`not an ${METHODS[method]?.name ?? 'ML-DSA'} public key`);
   return b;
 }
 
-const rawPublicKey = (spki) => spki.subarray(SPKI_PREFIX.length);
-const spkiFromRaw = (raw) => { const out = new Uint8Array(SPKI_PREFIX.length + raw.length); out.set(SPKI_PREFIX); out.set(raw, SPKI_PREFIX.length); return out; };
-const isSecondPrivateKey = (bytes) => bytes.length === PKCS8_SEED_PREFIX.length + 32 && startsWith(bytes, PKCS8_SEED_PREFIX);
-const pkcs8FromSeed = (seed) => { const out = new Uint8Array(PKCS8_SEED_PREFIX.length + 32); out.set(PKCS8_SEED_PREFIX); out.set(seed, PKCS8_SEED_PREFIX.length); return out; };
+const spkiFromRaw = (raw, method) => join(METHODS[method].spki, raw);
+/** The method of a second private key (PKCS8 DER holding the seed), or null when it is not one. */
+const secondPrivateKeyMethod = (bytes) => (bytes.length === 54 ? SECOND_KEY_ALGORITHMS.find((m) => startsWith(bytes, METHODS[m].pkcs8)) ?? null : null);
+const pkcs8FromSeed = (seed, method) => join(METHODS[method].pkcs8, seed);
+function join(a, b) { const out = new Uint8Array(a.length + b.length); out.set(a); out.set(b, a.length); return out; }
 
 // Reached without an import statement, so this file still loads in a browser.
 const nodeCrypto = () => { try { return globalThis.process?.getBuiltinModule?.('node:crypto') ?? null; } catch { return null; } };
 
 let native; // undefined until looked for
-/** Node's own ML-DSA, or null. Judged by what the runtime says the key is, not by a version number. */
+/** Node's own ML-DSA, or null. Judged by what the runtime says the keys are, not by a version number: all levels or none. */
 function builtIn() {
   if (native !== undefined) return native;
   const c = nodeCrypto();
   try {
-    const key = c.createPublicKey({ key: Buffer.from(spkiFromRaw(new Uint8Array(PUBLIC_KEY_BYTES))), format: 'der', type: 'spki' });
-    native = key.asymmetricKeyType === SECOND_KEY_ALGORITHM ? c : null;
+    native = SECOND_KEY_ALGORITHMS.every((m) =>
+      c.createPublicKey({ key: Buffer.from(spkiFromRaw(new Uint8Array(METHODS[m].publicKeyBytes), m)), format: 'der', type: 'spki' }).asymmetricKeyType === m) ? c : null;
   } catch { native = null; }
   return native;
 }
@@ -362,14 +386,14 @@ function builtIn() {
 /** Can this computer sign with a second key? Only Node's own code ever does (24.6 or later). */
 const canSignSecond = () => Boolean(builtIn());
 
-/** Sign with an ML-DSA-65 key (PKCS8 DER holding the seed). Hedged, as FIPS 204 prefers. */
+/** Sign with a second key (PKCS8 DER holding the seed). Hedged, as FIPS 204 prefers. */
 function signSecond(pkcs8, message) {
   const c = builtIn();
   if (!c) throw new SecondKeyUnavailable('sign');
   return encodeBase64(c.sign(null, message, c.createPrivateKey({ key: Buffer.from(pkcs8), format: 'der', type: 'pkcs8' })));
 }
 
-/** The public half of an ML-DSA-65 private key, as base64 SPKI DER. */
+/** The public half of a second private key, as base64 SPKI DER. */
 function secondPublicFromPrivate(pkcs8) {
   const c = builtIn();
   if (!c) throw new SecondKeyUnavailable('sign');
@@ -377,7 +401,7 @@ function secondPublicFromPrivate(pkcs8) {
 }
 
 let library = null;
-/** Used by './second-key-library.js'. Checking only: there is no way to register a signer. */
+/** Used by './second-key-library.js': (method, signature, message, raw public key) => boolean. Checking only: there is no way to register a signer. */
 function registerLibraryVerifier(verify) { library = verify; }
 
 /** What will check a second signature here: 'built-in', 'library', or null for nothing. */
@@ -386,21 +410,22 @@ function secondKeyEngine() {
 }
 
 /**
+ * @param {string} method  The method the document names. A key of another one never verifies.
  * @returns {boolean} whether the signature verifies. False for one of the wrong length or spelling.
  * @throws {SecondKeyUnavailable} when nothing here can compute it
  */
-function verifySecond(publicKeyBase64, signatureBase64, message) {
-  const spki = secondPublicKeyBytes(publicKeyBase64);
+function verifySecond(method, publicKeyBase64, signatureBase64, message) {
+  const spki = secondPublicKeyBytes(publicKeyBase64, method);
   let signature;
   try { signature = strictBase64(signatureBase64); } catch { return false; }
-  if (signature.length !== SIGNATURE_BYTES) return false;
+  if (signature.length !== METHODS[method].signatureBytes) return false;
   const c = builtIn();
   if (c) {
     const key = c.createPublicKey({ key: Buffer.from(spki), format: 'der', type: 'spki' });
     return c.verify(null, message, key, signature);
   }
   if (!library) throw new SecondKeyUnavailable('check');
-  return library(signature, message, rawPublicKey(spki));
+  return library(method, signature, message, spki.subarray(METHODS[method].spki.length));
 }
 
 
@@ -418,7 +443,7 @@ __webpack_require__.d(__webpack_exports__, {
   verifyDeclaration: () => (/* binding */ verifyDeclaration)
 });
 
-// UNUSED EXPORTS: SECOND_KEY_ALGORITHM, SIGNATURE_METHODS, SecondKeyUnavailable, checkDecisionBasis, checkDeclaration, checkInteropLinks, checkPins, continuityOf, keyHistoryDigest, keyHistoryLocation, locateDeclaration, locateIndex, openDeliveredDeclaration, parseProvenanceId, readIndex, readIssuer, secondKeyEngine, verifyAgentChallenge, verifyAgentRevocation, verifyAttestation, verifyAttestationWithdrawal, verifyChallenge, verifyKeyHistory, verifyNotice, verifyRevocation
+// UNUSED EXPORTS: SECOND_KEY_ALGORITHM, SECOND_KEY_ALGORITHMS, SIGNATURE_METHODS, SecondKeyUnavailable, checkDecisionBasis, checkDeclaration, checkInteropLinks, checkPins, continuityOf, keyHistoryDigest, keyHistoryLocation, locateDeclaration, locateIndex, openDeliveredDeclaration, parseProvenanceId, readIndex, readIssuer, secondKeyEngine, verifyAgentChallenge, verifyAgentRevocation, verifyAttestation, verifyAttestationWithdrawal, verifyChallenge, verifyKeyHistory, verifyNotice, verifyRevocation
 
 ;// CONCATENATED MODULE: ./node_modules/provenance-protocol/src/compare.js
 /**
@@ -686,8 +711,8 @@ var mldsa = __webpack_require__(3845);
 
 
 
-/** The signature methods this version knows. */
-const SIGNATURE_METHODS = ['ed25519', mldsa/* SECOND_KEY_ALGORITHM */.Jr];
+/** The signature methods this version supports. */
+const SIGNATURE_METHODS = Object.keys(mldsa/* METHODS */.J8);
 
 /** The methods a caller no longer relies on. An unknown name is a mistake, never ignored. */
 function signatures_distrustSet(distrust) {
@@ -733,8 +758,8 @@ async function signatures_checkOne(slot, message, distrust) {
   if (!signature) return is('missing');
   if (!publicKey) return is('not-checked', 'key');
   try {
-    const good = algorithm === mldsa/* SECOND_KEY_ALGORITHM */.Jr
-      ? (0,mldsa/* verifySecond */.AP)(publicKey, signature, new TextEncoder().encode(message))
+    const good = (0,mldsa/* isSecondMethod */.Ij)(algorithm)
+      ? (0,mldsa/* verifySecond */.AP)(algorithm, publicKey, signature, new TextEncoder().encode(message))
       : await signatures_verifyEd25519(publicKey, signature, message);
     return is(good ? 'verified' : 'wrong');
   } catch (e) {
@@ -749,9 +774,13 @@ async function signatures_checkOne(slot, message, distrust) {
  * (dated when the key was not in use), 'stolen', or 'stolen-later' (reported
  * stolen, but the document is known to have existed before that).
  *
+ * `secondRequired`: a second signature must be there, and must verify. The caller
+ * leaves it out only when the key that should have made it is of a method no
+ * longer relied on; what the document says of itself never waives it.
+ *
  * @returns {{ status: 'valid'|'invalid'|'unchecked', code: string, reason: string|null, signedBy: 'one'|'both'|'one-of-two'|null, earlierKey: boolean, stolenLater: boolean }}
  */
-function signatures_overall(checked, { distrust, history = 'none', historyReason = null, standing = {}, secondRequired = false, noun = 'document' } = {}) {
+function signatures_overall(checked, { history = 'none', historyReason = null, standing = {}, secondRequired = false, noun = 'document' } = {}) {
   const say = (status, code, reason, extra = {}) => ({ status, code, reason, signedBy: null, earlierKey: false, stolenLater: false, ...extra });
   const relied = checked.filter((c) => c.result !== 'not-relied-on');
   const present = relied.filter((c) => c.result !== 'missing');
@@ -771,7 +800,7 @@ function signatures_overall(checked, { distrust, history = 'none', historyReason
     return say('unchecked', 'key-stolen', `Its key was later reported compromised, and nothing shows that the ${noun} existed before that`);
   }
   const second = checked.find((c) => c.role === 'second');
-  if (secondRequired && !distrust.has(mldsa/* SECOND_KEY_ALGORITHM */.Jr) && (!second || second.result === 'missing')) {
+  if (secondRequired && second?.result !== 'verified') {
     return say('invalid', 'second-missing', 'The second signature that the issuer requires for this is missing');
   }
   return say('valid', 'ok', null, {
@@ -815,9 +844,11 @@ async function readKeys(keys) {
     const at = `key ${i + 1}`;
     if (!isPlain(k)) throw new Error(`${at} is not an object`);
     if (k.role !== 'first' && k.role !== 'second') throw new Error(`${at} has no known role`);
-    const wanted = k.role === 'second' ? [SECOND_KEY_ALGORITHM] : ['ed25519', SECOND_KEY_ALGORITHM];
+    const unknown = unsupportedMethod([k.algorithm]);
+    if (unknown) throw new Error(`${at} is of the method ${unknown}, which this version of the tool does not support`);
+    const wanted = k.role === 'second' ? SECOND_KEY_ALGORITHMS : ['ed25519', ...SECOND_KEY_ALGORITHMS];
     if (!wanted.includes(k.algorithm) || algorithmOf(k.public_key) !== k.algorithm) throw new Error(`${at} is not a ${k.role} key of the method it names`);
-    if (k.algorithm === SECOND_KEY_ALGORITHM) secondPublicKeyBytes(k.public_key);
+    if (isSecondMethod(k.algorithm)) secondPublicKeyBytes(k.public_key, k.algorithm);
     if (await fingerprintOf(k.public_key) !== k.key_fingerprint) throw new Error(`${at} has a fingerprint that is not its own`);
     const from = time(k.valid_from), to = 'valid_to' in k ? time(k.valid_to) : undefined;
     if (from === null || to === null || (to !== undefined && to < from)) throw new Error(`${at} has dates that make no sense`);
@@ -876,7 +907,7 @@ async function history_verifyKeyHistory(history, { provenanceId, publicKey, seco
   const checked = [await checkOne({ role: 'first', algorithm: first.algorithm, publicKey: first.publicKey, signature: history.signature, keyFingerprint: first.fingerprint }, payload, off)];
   if (second) checked.push(await checkOne({ role: 'second', algorithm: second.algorithm, publicKey: second.publicKey, signature: history.second_signature?.signature, keyFingerprint: second.fingerprint }, payload, off));
   if (checked.some((c) => c.result === 'missing')) return no('a signature is missing');
-  const v = overall(checked, { distrust: off });
+  const v = overall(checked);
   if (v.status !== 'valid') return no(v.code === 'runtime' ? v.reason : 'its signature does not verify', { runtime: v.code === 'runtime' });
   // Once Ed25519 is no longer relied on, only a second key learned from the declaration itself vouches for a history:
   // otherwise anyone who can forge the first signature could list a second key of their own.
@@ -896,6 +927,16 @@ function history_keyStanding(issuer, role, fingerprint, issuedAt, existedBefore 
   if (issuedAt < k.from || (k.to !== null && issuedAt > k.to)) return 'outside';
   if (k.ended === 'compromised') return existedBefore !== null && existedBefore < k.compromisedAt ? 'stolen-later' : 'stolen';
   return k.ended === null ? 'current' : 'earlier';
+}
+
+/**
+ * Whether a missing second signature is to be passed over: only when every
+ * second key the issuer had in use at that date is of a method the caller no
+ * longer relies on. Read from the issuer's keys, never from the document.
+ */
+function history_secondWaived(issuer, issuedAt, distrust) {
+  const inUse = issuer.keys.filter((k) => k.role === 'second' && issuedAt >= k.from && (k.to === null || issuedAt <= k.to)).map((k) => k.algorithm);
+  return (inUse.length ? inUse : SECOND_KEY_ALGORITHMS).every((m) => distrust.has(m));
 }
 
 ;// CONCATENATED MODULE: ./node_modules/provenance-protocol/src/verify.js
@@ -953,6 +994,8 @@ function isNewer(version, known) {
   const rank = (v) => { const [a, b] = v.split('.').map(Number); return a * 10000 + b; };
   return Number(m[1]) * 10000 + Number(m[2]) > Math.max(...known.map(rank));
 }
+/** A method named by a document, and not supported here: nothing is known about the document, so nothing is said of it. */
+const unsupported = (method) => `Could not be checked: the signature method ${method} is not supported by this version of the tool. ${UPDATE}`;
 const UPDATE = 'Update this tool and check again; nothing was found wrong with the document itself.';
 
 async function isEd25519PublicKey(publicKeyBase64) {
@@ -1131,6 +1174,10 @@ async function verifyDeclaration(declaration, options = {}) {
       reason: `Could not be checked: spec version ${declaration.provenance} is newer than this verifier. ${UPDATE}` };
   }
 
+  // From 0.4 a declaration names its methods, and a later one may be named.
+  const strange = declaration.provenance === '0.4' ? (0,mldsa/* unsupportedMethod */.Tj)([identity?.algorithm, identity?.second_key?.algorithm]) : null;
+  if (strange) return { ...result, signed: signature !== null, status: 'unchecked', code: 'unsupported-method', reason: unsupported(strange) };
+
   if (!identity) return { ...result, code: 'unsigned', reason: 'No identity block' };
   if (!publicKey) return { ...result, reason: 'identity.public_key is missing' };
 
@@ -1138,30 +1185,30 @@ async function verifyDeclaration(declaration, options = {}) {
   const two = specVersion === '0.4';
   const algorithm = two ? identity.algorithm ?? ALGORITHM : String(identity.algorithm ?? ALGORITHM).toLowerCase();
   // ML-DSA alone is for the day Ed25519 can no longer be relied on, and only a caller can say that day has come.
-  const alone = two && algorithm === mldsa/* SECOND_KEY_ALGORITHM */.Jr;
+  const alone = two && (0,mldsa/* isSecondMethod */.Ij)(algorithm);
   if (algorithm !== ALGORITHM && !alone) {
     return { ...result, reason: `Unsupported algorithm: ${identity.algorithm}` };
   }
   if (alone && (!distrust.has(ALGORITHM) || 'second_key' in identity)) {
-    return { ...result, reason: `identity.algorithm ${mldsa/* SECOND_KEY_ALGORITHM */.Jr} is accepted only on its own, and only by a checker that no longer relies on ${ALGORITHM}` };
+    return { ...result, reason: `identity.algorithm ${algorithm} is accepted only on its own, and only by a checker that no longer relies on ${ALGORITHM}` };
   }
 
   try {
-    if (alone) (0,mldsa/* secondPublicKeyBytes */.C$)(publicKey);
+    if (alone) (0,mldsa/* secondPublicKeyBytes */.C$)(publicKey, algorithm);
     result.fingerprint = await keyFingerprint(publicKey);
   } catch {
-    return { ...result, reason: alone ? 'identity.public_key is not a valid ML-DSA-65 key' : 'identity.public_key is not a valid Ed25519 key' };
+    return { ...result, reason: alone ? `identity.public_key is not a valid ${mldsa/* METHODS */.J8[algorithm].name} key` : 'identity.public_key is not a valid Ed25519 key' };
   }
 
   const second = identity.second_key;
   if (second !== undefined) {
     if (!two) return { ...result, reason: `identity.second_key needs spec version 0.4; this declaration says ${specVersion}` };
     const why = second === null || typeof second !== 'object' || Array.isArray(second) ? 'must be an object'
-      : second.algorithm !== mldsa/* SECOND_KEY_ALGORITHM */.Jr ? `must name the algorithm ${mldsa/* SECOND_KEY_ALGORITHM */.Jr}`
+      : !(0,mldsa/* isSecondMethod */.Ij)(second.algorithm) ? 'must name a method that a second key can have'
       : typeof second.public_key !== 'string' ? 'has no public_key'
-      : typeof second.signature !== 'string' && !distrust.has(mldsa/* SECOND_KEY_ALGORITHM */.Jr) ? 'has no signature: once a second key is named, both signatures are required' : null;
+      : typeof second.signature !== 'string' && !distrust.has(second.algorithm) ? 'has no signature: once a second key is named, both signatures are required' : null;
     if (why) return { ...result, signed: signature !== null, reason: `identity.second_key ${why}` };
-    try { (0,mldsa/* secondPublicKeyBytes */.C$)(second.public_key); } catch { return { ...result, signed: signature !== null, reason: 'identity.second_key.public_key is not a valid ML-DSA-65 key' }; }
+    try { (0,mldsa/* secondPublicKeyBytes */.C$)(second.public_key, second.algorithm); } catch { return { ...result, signed: signature !== null, reason: `identity.second_key.public_key is not a valid ${mldsa/* METHODS */.J8[second.algorithm].name} key` }; }
     result.secondPublicKey = second.public_key;
     result.secondFingerprint = await keyFingerprint(second.public_key);
   }
@@ -1202,9 +1249,9 @@ async function verifyDeclaration(declaration, options = {}) {
   }
 
   const checked = [await signatures_checkOne({ role: 'first', algorithm, publicKey, signature, keyFingerprint: result.fingerprint }, payload, distrust)];
-  if (second) checked.push(await signatures_checkOne({ role: 'second', algorithm: mldsa/* SECOND_KEY_ALGORITHM */.Jr, publicKey: second.public_key, signature: second.signature, keyFingerprint: result.secondFingerprint }, payload, distrust));
+  if (second) checked.push(await signatures_checkOne({ role: 'second', algorithm: second.algorithm, publicKey: second.public_key, signature: second.signature, keyFingerprint: result.secondFingerprint }, payload, distrust));
   result.signatures = checked;
-  const v = signatures_overall(checked, { distrust, noun: 'declaration' });
+  const v = signatures_overall(checked, { noun: 'declaration' });
   result.status = v.status; result.code = v.code; result.signedBy = v.signedBy;
   if (v.status !== 'valid') {
     return { ...result, reason: checked[0].detail === 'malformed' ? 'identity.signature is malformed' : v.reason };
@@ -1259,13 +1306,14 @@ function continuityOf(accepted, present, rotation = null) {
 async function bothVerify(publicKey, signature, payload, options) {
   const distrust = distrustSet(options?.distrust);
   const { secondPublicKey, secondSignature } = options ?? {};
+  const method = secondPublicKey ? algorithmOf(secondPublicKey) : null;
   const one = async () => { try { return await verifyEd25519(publicKey, signature, payload()); } catch { return false; } };
   const two = () => {
     if (typeof secondSignature !== 'string') return false;
-    try { return verifySecond(secondPublicKey, secondSignature, new TextEncoder().encode(payload())); }
+    try { return verifySecond(method, secondPublicKey, secondSignature, new TextEncoder().encode(payload())); }
     catch (e) { if (e instanceof SecondKeyUnavailable) throw e; return false; }
   };
-  const asked = [...(distrust.has(ALGORITHM) ? [] : [one]), ...(secondPublicKey && !distrust.has(SECOND_KEY_ALGORITHM) ? [two] : [])];
+  const asked = [...(distrust.has(ALGORITHM) ? [] : [one]), ...(secondPublicKey && !distrust.has(method) ? [two] : [])];
   if (!asked.length) return false;
   for (const f of asked) if (!(await f())) return false;
   return true;
@@ -1585,7 +1633,7 @@ function parseTime(value) {
 /** A `second_signature` member as formats 0.2 (attestation) and 0.3 (notice) carry it; a string says what is wrong with it. */
 function readSecondSignature(v) {
   if (v === undefined) return null;
-  if (v === null || typeof v !== 'object' || Array.isArray(v) || v.algorithm !== SECOND_KEY_ALGORITHM
+  if (v === null || typeof v !== 'object' || Array.isArray(v) || !isSecondMethod(v.algorithm)
     || !/^[0-9a-f]{64}$/.test(v.key_fingerprint ?? '') || typeof v.signature !== 'string' || !v.signature) return 'second_signature';
   return v;
 }
@@ -1733,6 +1781,9 @@ async function verifyAttestation(attestation, options = {}) {
       : `Attestation version ${a.attestation ?? '(missing)'} is not known to this verifier`, { ...facts, code: 'newer-format' });
   }
 
+  const strange = a.attestation === '0.2' ? unsupportedMethod([a.second_signature?.algorithm]) : null;
+  if (strange) return out('unchecked', unsupported(strange), { ...facts, code: 'unsupported-method' });
+
   const missing = [];
   if (typeof a.id !== 'string' || !a.id) missing.push('id');
   if (!facts.kind) missing.push('kind');
@@ -1757,7 +1808,7 @@ async function verifyAttestation(attestation, options = {}) {
   if (validUntil <= issuedAt) return out('invalid', 'valid_until is not after issued_at', facts);
 
   const { issuer, issuerPublicKey, issuerSecondPublicKey } = options;
-  const context = { distrust, noun: 'attestation', standing: {} };
+  const context = { noun: 'attestation', standing: {} };
   let firstKey = null, secondKey = null;
   if (issuer) {
     facts.scope = 'issuer';
@@ -1778,7 +1829,7 @@ async function verifyAttestation(attestation, options = {}) {
     if (second) secondKey = find('second', second.key_fingerprint);
     context.history = issuer.history;
     context.historyReason = issuer.historyReason;
-    context.secondRequired = issuer.secondRequired.some((r) => r.kind === a.kind && issuedAt >= r.from);
+    context.secondRequired = issuer.secondRequired.some((r) => r.kind === a.kind && issuedAt >= r.from) && !secondWaived(issuer, issuedAt, distrust);
   } else {
     if (typeof issuerPublicKey !== 'string' || !issuerPublicKey) {
       return out('unchecked', 'No issuer public key supplied — the signature was not checked', facts);
@@ -1796,20 +1847,23 @@ async function verifyAttestation(attestation, options = {}) {
     firstKey = issuerPublicKey;
     if (second && issuerSecondPublicKey) {
       let fp = null;
-      try { secondPublicKeyBytes(issuerSecondPublicKey); fp = await keyFingerprint(issuerSecondPublicKey); } catch { /* reported below */ }
+      try { strictBase64(issuerSecondPublicKey); fp = await keyFingerprint(issuerSecondPublicKey); } catch { /* reported below */ }
       if (fp !== second.key_fingerprint) return out('invalid', 'Attestation names a different second key than the one supplied', { ...facts, code: 'key-not-issuers' });
       secondKey = issuerSecondPublicKey;
     }
   }
 
+  // The key says what its method is. A document that names another one could otherwise choose to have its signature passed over.
+  if (secondKey && algorithmOf(secondKey) !== second.algorithm) return out('invalid', 'second_signature names another method than its key has', facts);
+
   let payload;
   try { payload = attestationSigningPayload(a); } catch (e) { return out('invalid', `Signature could not be checked: ${e.message}`, facts); }
-  const firstMethod = firstKey && algorithmOf(firstKey) === SECOND_KEY_ALGORITHM ? SECOND_KEY_ALGORITHM : ALGORITHM;
-  if (firstMethod === SECOND_KEY_ALGORITHM && (a.attestation === '0.1' || !distrust.has(ALGORITHM))) {
-    return out('invalid', `A first key of ${SECOND_KEY_ALGORITHM} is accepted only from format 0.2, by a checker that no longer relies on ${ALGORITHM}`, facts);
+  const firstMethod = firstKey && isSecondMethod(algorithmOf(firstKey)) ? algorithmOf(firstKey) : ALGORITHM;
+  if (firstMethod !== ALGORITHM && (a.attestation === '0.1' || !distrust.has(ALGORITHM))) {
+    return out('invalid', `A first key of ${firstMethod} is accepted only from format 0.2, by a checker that no longer relies on ${ALGORITHM}`, facts);
   }
   const checked = [await checkOne({ role: 'first', algorithm: firstMethod, publicKey: firstKey, signature: a.signature, keyFingerprint: a.issuer.key_fingerprint }, payload, distrust)];
-  if (second) checked.push(await checkOne({ role: 'second', algorithm: SECOND_KEY_ALGORITHM, publicKey: secondKey, signature: second.signature, keyFingerprint: second.key_fingerprint }, payload, distrust));
+  if (second) checked.push(await checkOne({ role: 'second', algorithm: second.algorithm, publicKey: secondKey, signature: second.signature, keyFingerprint: second.key_fingerprint }, payload, distrust));
   facts.signatures = checked;
   // One supplied key cannot vouch for a record that two keys signed: a wrong first signature still says so, a right one is not the whole answer.
   if (!issuer && checked[1]?.detail === 'key') {
@@ -1902,6 +1956,8 @@ async function verifyNotice(notice, options = {}) {
       : `Notice version ${n.notice ?? '(missing)'} is not known to this verifier`, { ...facts, code: 'newer-format' });
   }
   const two = n.notice === '0.3';
+  const strange = two ? unsupportedMethod([n.second_signature?.algorithm, n.claims?.new_second_key?.algorithm, ...(Array.isArray(n.claims?.new_key_proofs) ? n.claims.new_key_proofs.map((p) => p?.algorithm) : [])]) : null;
+  if (strange) return out('unchecked', unsupported(strange), { ...facts, code: 'unsupported-method' });
 
   const missing = [];
   if (typeof n.id !== 'string' || !n.id) missing.push('id');
@@ -1923,9 +1979,10 @@ async function verifyNotice(notice, options = {}) {
     return out('unchecked', 'No public key supplied — the signature was not checked', facts);
   }
   let fingerprint, secondFingerprint = null;
+  const secondMethod = secondPublicKey ? algorithmOf(secondPublicKey) : second?.algorithm;
   try {
     fingerprint = await keyFingerprint(publicKey);
-    if (secondPublicKey) { secondPublicKeyBytes(secondPublicKey); secondFingerprint = await keyFingerprint(secondPublicKey); }
+    if (secondPublicKey) { secondPublicKeyBytes(secondPublicKey, secondMethod); secondFingerprint = await keyFingerprint(secondPublicKey); }
   } catch {
     return out('unchecked', 'Public key is not valid base64', facts);
   }
@@ -1933,19 +1990,21 @@ async function verifyNotice(notice, options = {}) {
     return out('invalid', 'Notice names a different signing key than the one supplied', { ...facts, code: 'key-not-issuers' });
   }
 
+  if (second && second.algorithm !== secondMethod) return out('invalid', 'second_signature names another method than its key has', facts);
+
   let payload;
   try { payload = noticeSigningPayload(n); } catch (e) { return out('invalid', `Signature could not be checked: ${e.message}`, facts); }
-  const algorithm = algorithmOf(publicKey) === SECOND_KEY_ALGORITHM && two && distrust.has(ALGORITHM) ? SECOND_KEY_ALGORITHM : ALGORITHM;
+  const algorithm = isSecondMethod(algorithmOf(publicKey)) && two && distrust.has(ALGORITHM) ? algorithmOf(publicKey) : ALGORITHM;
   const checked = [await checkOne({ role: 'first', algorithm, publicKey, signature: n.signature, keyFingerprint: fingerprint }, payload, distrust)];
   if (second || secondPublicKey) {
-    checked.push(await checkOne({ role: 'second', algorithm: SECOND_KEY_ALGORITHM, publicKey: secondPublicKey, signature: second?.signature, keyFingerprint: secondFingerprint ?? second.key_fingerprint }, payload, distrust));
+    checked.push(await checkOne({ role: 'second', algorithm: secondMethod, publicKey: secondPublicKey, signature: second?.signature, keyFingerprint: secondFingerprint ?? second.key_fingerprint }, payload, distrust));
   }
   facts.signatures = checked;
   if (checked[1]?.detail === 'key') {
     if (checked[0].result === 'wrong') return out('invalid', 'Signature does not verify', { ...facts, code: 'wrong-signature' });
     return out('unchecked', 'It carries two signatures and only one key was supplied, so the second signature was not checked', { ...facts, code: 'second-key-needed' });
   }
-  const v = overall(checked, { distrust, noun: 'notice', secondRequired: Boolean(secondPublicKey) });
+  const v = overall(checked, { noun: 'notice', secondRequired: Boolean(secondPublicKey) && !distrust.has(secondMethod) });
   if (v.status !== 'valid') {
     return out(v.status, v.code === 'second-missing' ? 'The agent has two keys and only one of them signed this notice' : v.reason, { ...facts, code: v.code });
   }
@@ -1979,14 +2038,14 @@ async function checkNewKeys(n, { payload, old, newKeyFingerprint }) {
   const s = n.claims.new_second_key;
   let newSecondKeyFingerprint = null;
   if (s !== null) {
-    if (typeof s !== 'object' || Array.isArray(s) || s.algorithm !== SECOND_KEY_ALGORITHM) return bad('claims.new_second_key is malformed');
-    try { secondPublicKeyBytes(s.public_key); newSecondKeyFingerprint = await keyFingerprint(s.public_key); } catch { return bad('claims.new_second_key is not a valid ML-DSA-65 key'); }
+    if (typeof s !== 'object' || Array.isArray(s) || !isSecondMethod(s.algorithm)) return bad('claims.new_second_key is malformed');
+    try { secondPublicKeyBytes(s.public_key, s.algorithm); newSecondKeyFingerprint = await keyFingerprint(s.public_key); } catch { return bad(`claims.new_second_key is not a valid ${METHODS[s.algorithm].name} key`); }
   }
   const proofs = n.claims.new_key_proofs ?? [];
   if (!Array.isArray(proofs)) return bad('claims.new_key_proofs is malformed');
   const fresh = [
     { fp: newKeyFingerprint, algorithm: ALGORITHM, publicKey: n.claims.new_public_key },
-    ...(newSecondKeyFingerprint ? [{ fp: newSecondKeyFingerprint, algorithm: SECOND_KEY_ALGORITHM, publicKey: s.public_key }] : []),
+    ...(newSecondKeyFingerprint ? [{ fp: newSecondKeyFingerprint, algorithm: s.algorithm, publicKey: s.public_key }] : []),
   ].filter((k) => !old.includes(k.fp));
   if (proofs.length !== fresh.length) return bad('claims.new_key_proofs must hold one signature by each new key, and no other', 'new-key-proof');
   for (const k of fresh) {
