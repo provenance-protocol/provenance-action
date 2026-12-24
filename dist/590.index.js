@@ -8591,8 +8591,8 @@ var dist = __webpack_require__(8815);
 var external_node_child_process_ = __webpack_require__(1421);
 // EXTERNAL MODULE: ./node_modules/provenance-protocol/src/keygen.js
 var keygen = __webpack_require__(4891);
-// EXTERNAL MODULE: ./node_modules/provenance-protocol/src/verify.js + 1 modules
-var verify = __webpack_require__(5570);
+// EXTERNAL MODULE: ./node_modules/provenance-protocol/src/verify.js + 3 modules
+var verify = __webpack_require__(1904);
 ;// CONCATENATED MODULE: ./node_modules/provenance-protocol/src/validate.js
 /**
  * provenance-protocol/validate — check documents against the published schemas
@@ -8619,9 +8619,10 @@ const schema = (name) => {
   return cache.get(name);
 };
 
-const DECLARATION_SCHEMAS = { '0.1': 'provenance-0.1.json', '0.2': 'provenance-0.2.json', '0.3': 'provenance-0.3.json' };
-const ATTESTATION_SCHEMAS = { '0.1': 'attestation-0.1.json' };
-const NOTICE_SCHEMAS = { '0.1': 'notice-0.1.json', '0.2': 'notice-0.2.json' };
+const DECLARATION_SCHEMAS = { '0.1': 'provenance-0.1.json', '0.2': 'provenance-0.2.json', '0.3': 'provenance-0.3.json', '0.4': 'provenance-0.4.json' };
+const ATTESTATION_SCHEMAS = { '0.1': 'attestation-0.1.json', '0.2': 'attestation-0.2.json' };
+const NOTICE_SCHEMAS = { '0.1': 'notice-0.1.json', '0.2': 'notice-0.2.json', '0.3': 'notice-0.3.json' };
+const KEY_HISTORY_SCHEMAS = { '0.1': 'key-history-0.1.json' };
 const INDEX_SCHEMAS = { '0.1': 'index-0.1.json' };
 
 const KNOWN = new Set([
@@ -8713,7 +8714,7 @@ function run(doc, versionField, table, label) {
   if (!file) {
     return {
       valid: false,
-      errors: [`${versionField}: version ${JSON.stringify(version ?? null)} is not known to this validator (known: ${Object.keys(table).join(', ')})`],
+      errors: [`${versionField}: version ${JSON.stringify(version ?? null)} is not known to this validator (known: ${Object.keys(table).join(', ')}). If the file is newer than this tool, update the tool.`],
       warnings: [],
     };
   }
@@ -8759,6 +8760,16 @@ function validateAttestation(attestation) {
  */
 function validateNotice(notice) {
   return run(notice, 'notice', NOTICE_SCHEMAS, 'Notice');
+}
+
+/**
+ * Validate a parsed key history against the schema for its `key_history` version.
+ *
+ * @param {object} history
+ * @returns {{ valid: boolean, errors: string[], warnings: string[] }}
+ */
+function validateKeyHistory(history) {
+  return run(history, 'key_history', KEY_HISTORY_SCHEMAS, 'Key history');
 }
 
 /**
@@ -9305,9 +9316,10 @@ function updateDeclarationText(text, findings, { json = false } = {}) {
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
 /* harmony export */   signNotice: () => (/* binding */ signNotice)
 /* harmony export */ });
-/* unused harmony exports generateProvenanceKeyPair, signChallenge, signRevocation, signAgentChallenge, signAgentRevocation, signDeclaration, signForProvenance, signAttestation, signAttestationWithdrawal */
+/* unused harmony exports generateProvenanceKeyPair, signChallenge, signRevocation, generateSecondKeyPair, publicKeyOf, signDeclarationWith, signAttestationWith, signNoticeWith, signKeyHistory, signAgentChallenge, signAgentRevocation, signDeclaration, signForProvenance, signAttestation, signAttestationWithdrawal */
 /* harmony import */ var crypto__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(6982);
 /* harmony import */ var _canonical_js__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(1044);
+/* harmony import */ var _mldsa_js__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(3845);
 /**
  * provenance-protocol — Key generation and signing utilities
  *
@@ -9335,6 +9347,9 @@ function updateDeclarationText(text, findings, { json = false } = {}) {
  * Note: This module uses Node.js built-in crypto. It is Node-only (not browser).
  * The verification side (verify.js) uses Web Crypto and works everywhere.
  */
+
+
+
 
 
 
@@ -9420,7 +9435,136 @@ function signRevocation(privateKeyBase64, provenanceId) {
   return signChallenge(privateKeyBase64, provenanceId, 'REVOKE');
 }
 
+/**
+ * Generate a second key: ML-DSA-65, used beside the first one, never instead of it.
+ * Needs Node 24.6 or later; throws SecondKeyUnavailable otherwise.
+ *
+ * @returns {{ publicKey: string, privateKey: string }}
+ *   publicKey  — base64 SPKI DER. Goes in identity.second_key.public_key
+ *   privateKey — base64 PKCS8 DER holding the 32-byte seed. Store as PROVENANCE_SECOND_PRIVATE_KEY
+ */
+function generateSecondKeyPair() {
+  if (!canSignSecond()) throw new SecondKeyUnavailable('sign');
+  const pkcs8 = pkcs8FromSeed(randomBytes(32));
+  return { publicKey: secondPublicFromPrivate(pkcs8), privateKey: Buffer.from(pkcs8).toString('base64') };
+}
+
+/**
+ * The public half of a private key of either kind, as base64 SPKI DER.
+ * @param {string} privateKeyBase64
+ * @returns {{ algorithm: 'ed25519'|'ml-dsa-65', publicKey: string, fingerprint: string }}
+ */
+function publicKeyOf(privateKeyBase64) {
+  const der = Buffer.from(String(privateKeyBase64), 'base64');
+  let algorithm, publicKey;
+  if (isSecondPrivateKey(der)) {
+    algorithm = SECOND_KEY_ALGORITHM;
+    publicKey = secondPublicFromPrivate(der);
+  } else {
+    let key;
+    try { key = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' }); } catch { throw new Error('Not a base64 PKCS8 private key'); }
+    if (key.asymmetricKeyType !== 'ed25519') throw new Error(`Not a key used here: ${key.asymmetricKeyType}`);
+    algorithm = 'ed25519';
+    publicKey = Buffer.from(createPublicKey(key).export({ type: 'spki', format: 'der' })).toString('base64');
+  }
+  return { algorithm, publicKey, fingerprint: createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex') };
+}
+
+/** Both keys, each checked to be of the kind its place needs. The second may be absent. */
+function pair({ firstPrivateKey, secondPrivateKey }) {
+  const first = publicKeyOf(firstPrivateKey);
+  if (first.algorithm !== 'ed25519') throw new Error('The first key must be an Ed25519 key');
+  const second = secondPrivateKey ? publicKeyOf(secondPrivateKey) : null;
+  if (second && second.algorithm !== SECOND_KEY_ALGORITHM) throw new Error('The second key must be an ML-DSA-65 key');
+  return { first, second };
+}
+const omit = (o, ...keys) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
+const secondSignature = (second) => ({ algorithm: SECOND_KEY_ALGORITHM, key_fingerprint: second.fingerprint });
+
+/**
+ * Sign a whole declaration with every key it has, and return it signed.
+ *
+ * With a second key the result is spec 0.4 and names both keys; without one it
+ * keeps its version. The input is not changed.
+ *
+ * @param {{ firstPrivateKey: string, secondPrivateKey?: string|null }} keys
+ * @param {object} declaration
+ * @returns {object}
+ */
+function signDeclarationWith(keys, declaration) {
+  const { first, second } = pair(keys);
+  const identity = { ...omit(declaration.identity ?? {}, 'signature', 'second_key'), public_key: first.publicKey, algorithm: 'ed25519' };
+  if (!second) {
+    if (declaration.identity?.second_key) throw new Error('This declaration names a second key, so both keys must sign it');
+    const d = { ...declaration, identity };
+    return { ...d, identity: { ...identity, signature: _sign(keys.firstPrivateKey, declarationSigningPayload(d)) } };
+  }
+  const d = { ...declaration, provenance: '0.4', identity: { ...identity, second_key: { algorithm: SECOND_KEY_ALGORITHM, public_key: second.publicKey } } };
+  const payload = declarationSigningPayload(d);
+  return { ...d, identity: { ...identity, signature: _sign(keys.firstPrivateKey, payload), second_key: { ...d.identity.second_key, signature: _sign(keys.secondPrivateKey, payload) } } };
+}
+
+/**
+ * Sign an attestation with every key the issuer has, and return it signed.
+ * With a second key it becomes format 0.2. `issuer.key_fingerprint` is filled in.
+ *
+ * @param {{ firstPrivateKey: string, secondPrivateKey?: string|null }} keys
+ * @param {object} attestation
+ * @returns {object}
+ */
+function signAttestationWith(keys, attestation) {
+  const { first, second } = pair(keys);
+  const a = { ...omit(attestation, 'signature', 'second_signature'), ...(second ? { attestation: '0.2', second_signature: secondSignature(second) } : {}), issuer: { ...attestation.issuer, key_fingerprint: first.fingerprint } };
+  return finish(keys, a, attestationSigningPayload(a), second);
+}
+
+/**
+ * Sign a notice with every key the agent has, and return it signed. With a
+ * second key it becomes format 0.3. For a rotation, `keys` are the OLD keys and
+ * `newKeys` the private halves of the keys that were not there before: each
+ * signs too, to show that it works.
+ *
+ * @param {{ firstPrivateKey: string, secondPrivateKey?: string|null }} keys
+ * @param {object} notice
+ * @param {string[]} [newKeys]
+ * @returns {object}
+ */
+function signNoticeWith(keys, notice, newKeys = []) {
+  const { first, second } = pair(keys);
+  const n = { ...omit(notice, 'signature', 'second_signature'), ...(second || newKeys.length ? { notice: '0.3' } : {}), ...(second ? { second_signature: secondSignature(second) } : {}), key_fingerprint: first.fingerprint };
+  if (newKeys.length) {
+    const fresh = newKeys.map((k) => ({ key: k, ...publicKeyOf(k) }));
+    n.claims = { ...notice.claims, new_key_proofs: fresh.map((k) => ({ algorithm: k.algorithm, key_fingerprint: k.fingerprint })) };
+    const payload = noticeSigningPayload(n);
+    n.claims.new_key_proofs = fresh.map((k) => ({ algorithm: k.algorithm, key_fingerprint: k.fingerprint, signature: _sign(k.key, payload) }));
+  }
+  return finish(keys, n, noticeSigningPayload(n), second);
+}
+
+/**
+ * Sign a key history with every current key, and return it signed.
+ *
+ * @param {{ firstPrivateKey: string, secondPrivateKey?: string|null }} keys
+ * @param {object} history
+ * @returns {object}
+ */
+function signKeyHistory(keys, history) {
+  const { second } = pair(keys);
+  const h = { ...omit(history, 'signature', 'second_signature'), ...(second ? { second_signature: secondSignature(second) } : {}) };
+  return finish(keys, h, keyHistorySigningPayload(h), second);
+}
+
+function finish(keys, document, payload, second) {
+  return {
+    ...document,
+    signature: _sign(keys.firstPrivateKey, payload),
+    ...(second ? { second_signature: { ...document.second_signature, signature: _sign(keys.secondPrivateKey, payload) } } : {}),
+  };
+}
+
 function _sign(privateKeyBase64, message) {
+  const der = Buffer.from(privateKeyBase64, 'base64');
+  if ((0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .isSecondPrivateKey */ .RL)(der)) return (0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .signSecond */ .GW)(der, Buffer.from(message, 'utf8'));
   const privateKey = (0,crypto__WEBPACK_IMPORTED_MODULE_0__.createPrivateKey)({
     key: Buffer.from(privateKeyBase64, 'base64'),
     format: 'der',
@@ -9476,10 +9620,7 @@ function signAgentRevocation(privateKeyBase64, provenanceId) {
  * @returns {string}                 Base64 signature — put it in identity.signature
  */
 function signDeclaration(privateKeyBase64, declaration) {
-  const keyBuffer = Buffer.from(privateKeyBase64, 'base64');
-  const privateKey = createPrivateKey({ key: keyBuffer, format: 'der', type: 'pkcs8' });
-  const message = Buffer.from(declarationSigningPayload(declaration), 'utf8');
-  return sign(null, message, privateKey).toString('base64');
+  return _sign(privateKeyBase64, declarationSigningPayload(declaration));
 }
 
 /**

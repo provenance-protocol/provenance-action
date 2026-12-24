@@ -57,8 +57,8 @@ outputs:
   release-notice:
     description: 'The signed release notice as JSON, when one was issued'
   signature:
-    description: "Signature result: 'declaration' (0.2, whole file covered), 'identity' (0.1, identity only), 'invalid', or 'none'" 
+    description: "Signature result: 'declaration' (0.2 and later, whole file covered), 'identity' (0.1, identity only), 'invalid', 'unchecked' (could not be checked: neither a pass nor a fault), or 'none'"
 
 runs:
-  using: 'node20'
+  using: 'node24'
   main: 'dist/index.js'

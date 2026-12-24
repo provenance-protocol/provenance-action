@@ -3,10 +3,10 @@ const fs = require('fs');
 const path = require('path');
 const yaml = require('js-yaml');
 
-// Spec versions this action understands. 0.2 and 0.3 sign the whole declaration
-// (0.3 adds pinned dependencies); 0.1 signs only the identity, leaving
+// Spec versions this action understands. 0.2 to 0.4 sign the whole declaration
+// (0.3 adds pinned dependencies, 0.4 a second key); 0.1 signs only the identity, leaving
 // capabilities and constraints unprotected.
-const KNOWN_SPEC_VERSIONS = ['0.1', '0.2', '0.3'];
+const KNOWN_SPEC_VERSIONS = ['0.1', '0.2', '0.3', '0.4'];
 
 // Standard vocabulary, read from the standard itself so the two cannot drift.
 // See SPEC.md, Capability Vocabulary, in provenance-protocol.
@@ -154,7 +154,7 @@ function validateProvenanceYml(content) {
  * declaration edited after it was signed, and a fork carrying the original's
  * declaration. Both look perfectly well-formed.
  */
-async function verifyIdentity(parsed, { checkRepository }) {
+async function verifyIdentity(parsed, { checkRepository, requireSignature }) {
   const errors = [];
   const warnings = [];
   const notes = [];
@@ -167,7 +167,12 @@ async function verifyIdentity(parsed, { checkRepository }) {
   if (parsed.identity && parsed.identity.signature) {
     const result = await verifyDeclaration(parsed);
 
-    if (!result.valid) {
+    if (result.status === 'unchecked') {
+      // Not a pass and not a fault in the file: say which, and leave a build that insists on a signature to fail.
+      signatureState = 'unchecked';
+      const said = `identity.signature could not be checked: ${result.reason}`;
+      (requireSignature ? errors : warnings).push(said);
+    } else if (!result.valid) {
       signatureState = 'invalid';
       errors.push(
         `identity.signature does not verify: ${result.reason || 'unknown reason'}. ` +
@@ -181,7 +186,9 @@ async function verifyIdentity(parsed, { checkRepository }) {
           'with signDeclaration() to cover the whole declaration.'
       );
     } else {
-      notes.push('identity.signature verifies and covers the whole declaration');
+      notes.push(result.signedBy === 'both'
+        ? 'both signatures verify and cover the whole declaration'
+        : 'identity.signature verifies and covers the whole declaration');
     }
   }
 
@@ -237,6 +244,10 @@ async function releaseNotice(parsed, privateKey) {
   }
   if (derived !== publicKey) {
     return { error: 'release-private-key does not match identity.public_key in the declaration' };
+  }
+  if (parsed.identity.second_key) {
+    // A notice by one key of two would read as a forgery.
+    return { error: 'this passport names a second key, and this version of the action signs release notices with the first one only. No notice was issued. Use a later version, or remove release-private-key' };
   }
 
   let digest;
@@ -477,7 +488,7 @@ async function run() {
     // Only worth verifying a file that parsed; a shape failure already reported.
     if (verifySignature && result.parsed) {
       try {
-        const identity = await verifyIdentity(result.parsed, { checkRepository });
+        const identity = await verifyIdentity(result.parsed, { checkRepository, requireSignature });
         result.errors.push(...identity.errors);
         result.warnings.push(...identity.warnings);
         identity.notes.forEach((n) => core.info(`\u2713 ${n}`));

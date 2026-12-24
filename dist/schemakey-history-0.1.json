@@ -1,0 +1,153 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://getprovenance.dev/schema/key-history-0.1.json",
+  "title": "Provenance key history",
+  "description": "Every key an issuer has signed with, from when to when, and how it ended. Signed by every current key. See SPEC.md, Key history.",
+  "type": "object",
+  "required": [
+    "key_history",
+    "provenance_id",
+    "sequence",
+    "updated_at",
+    "keys",
+    "signature"
+  ],
+  "properties": {
+    "key_history": {
+      "type": "string",
+      "enum": [
+        "0.1"
+      ]
+    },
+    "provenance_id": {
+      "type": "string",
+      "pattern": "^provenance:(github|npm|pypi|huggingface|clawmarket|domain):.+$"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Goes up with every change, so an older copy can be recognised."
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "role",
+          "algorithm",
+          "public_key",
+          "key_fingerprint",
+          "valid_from"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "first",
+              "second"
+            ]
+          },
+          "algorithm": {
+            "type": "string",
+            "enum": [
+              "ed25519",
+              "ml-dsa-65"
+            ]
+          },
+          "public_key": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9+/]+={0,2}$"
+          },
+          "key_fingerprint": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_to": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Absent: still in use."
+          },
+          "ended": {
+            "type": "string",
+            "enum": [
+              "rotated",
+              "lost",
+              "compromised"
+            ],
+            "description": "rotated: the earlier keys vouched for the next. lost: they could not. compromised: someone else may hold it."
+          },
+          "compromised_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "From when it may have been in other hands. With ended: compromised only."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "second_required": {
+      "type": "array",
+      "description": "For each kind of attestation, from when the issuer always adds the second signature.",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "from"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "signature": {
+      "type": "string",
+      "description": "Base64 signature by the current first key over 'provenance-key-history-v1:' + the canonical JSON of this document without signature and second_signature.signature."
+    },
+    "second_signature": {
+      "type": "object",
+      "required": [
+        "algorithm",
+        "key_fingerprint",
+        "signature"
+      ],
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "enum": [
+            "ml-dsa-65"
+          ]
+        },
+        "key_fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 of the second public key (SPKI DER), hex."
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+          "minLength": 4412,
+          "maxLength": 4412,
+          "description": "Base64 of the raw 3,309-byte ML-DSA-65 signature (FIPS 204, pure, empty context) over the same bytes as the first signature."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

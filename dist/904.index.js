@@ -1,6 +1,6 @@
 "use strict";
-exports.id = 570;
-exports.ids = [570];
+exports.id = 904;
+exports.ids = [904];
 exports.modules = {
 
 /***/ 1044:
@@ -10,7 +10,7 @@ exports.modules = {
 /* harmony export */   MI: () => (/* binding */ noticeSigningPayload),
 /* harmony export */   aK: () => (/* binding */ declarationSigningPayload)
 /* harmony export */ });
-/* unused harmony exports CanonicalError, CHALLENGE_DOMAIN, REVOCATION_DOMAIN, ATTESTATION_DOMAIN, ATTESTATION_WITHDRAWAL_DOMAIN, NOTICE_DOMAIN, challengePayload, revocationPayload, attestationSigningPayload, attestationWithdrawalPayload, canonicalJson, DECLARATION_SIGNING_DOMAIN */
+/* unused harmony exports CanonicalError, CHALLENGE_DOMAIN, REVOCATION_DOMAIN, ATTESTATION_DOMAIN, ATTESTATION_WITHDRAWAL_DOMAIN, NOTICE_DOMAIN, KEY_HISTORY_DOMAIN, challengePayload, revocationPayload, attestationSigningPayload, attestationWithdrawalPayload, keyHistorySigningPayload, canonicalJson, DECLARATION_SIGNING_DOMAIN */
 /**
  * provenance-protocol — canonical form for signing declarations
  *
@@ -65,6 +65,11 @@ const REVOCATION_DOMAIN = 'provenance-revocation-v1';
 const ATTESTATION_DOMAIN = 'provenance-attestation-v1';
 const ATTESTATION_WITHDRAWAL_DOMAIN = 'provenance-attestation-withdrawal-v1';
 const NOTICE_DOMAIN = 'provenance-notice-v1';
+const KEY_HISTORY_DOMAIN = 'provenance-key-history-v1';
+
+const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+/** The member with its own signature taken out: a signature cannot cover itself, or its twin. */
+const unsigned = (v) => { if (!isPlain(v)) return v; const { signature: _excluded, ...rest } = v; return rest; };
 
 /** Payload for proving live control of a key. Nonce must be single-use. */
 function challengePayload(provenanceId, nonce) {
@@ -145,6 +150,10 @@ function declarationSigningPayload(declaration) {
     // public_key and algorithm ARE covered; only the signature is excluded.
     const { signature: _excluded, ...identityRest } = identity;
     covered.identity = identityRest;
+    // Both keys sign the same bytes, and those bytes name both keys: neither can be taken off or swapped.
+    if (declaration.provenance === '0.4' && 'second_key' in identityRest) {
+      covered.identity = { ...identityRest, second_key: unsigned(identityRest.second_key) };
+    }
   }
 
   return `${DOMAIN}:${canonicalValue(covered)}`;
@@ -166,6 +175,7 @@ function attestationSigningPayload(attestation) {
     throw new CanonicalError('Attestation must be a parsed object');
   }
   const { signature: _excluded, ...covered } = attestation;
+  if (attestation.attestation === '0.2' && 'second_signature' in covered) covered.second_signature = unsigned(covered.second_signature);
   return `${ATTESTATION_DOMAIN}:${canonicalValue(covered)}`;
 }
 
@@ -201,7 +211,27 @@ function noticeSigningPayload(notice) {
     throw new CanonicalError('Notice must be a parsed object');
   }
   const { signature: _excluded, ...covered } = notice;
+  if (notice.notice === '0.3') {
+    if ('second_signature' in covered) covered.second_signature = unsigned(covered.second_signature);
+    if (isPlain(covered.claims) && Array.isArray(covered.claims.new_key_proofs)) {
+      covered.claims = { ...covered.claims, new_key_proofs: covered.claims.new_key_proofs.map(unsigned) };
+    }
+  }
   return `${NOTICE_DOMAIN}:${canonicalValue(covered)}`;
+}
+
+/**
+ * The exact string a key history is signed over: the canonical form of the
+ * whole document without `signature` and without `second_signature.signature`.
+ *
+ * @param {object} history
+ * @returns {string}
+ */
+function keyHistorySigningPayload(history) {
+  if (!isPlain(history)) throw new CanonicalError('Key history must be a parsed object');
+  const { signature: _excluded, ...covered } = history;
+  if ('second_signature' in covered) covered.second_signature = unsigned(covered.second_signature);
+  return `${KEY_HISTORY_DOMAIN}:${canonicalValue(covered)}`;
 }
 
 /**
@@ -221,7 +251,162 @@ function canonicalJson(value) {
 
 /***/ }),
 
-/***/ 5570:
+/***/ 3845:
+/***/ ((__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) => {
+
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   AP: () => (/* binding */ verifySecond),
+/* harmony export */   C$: () => (/* binding */ secondPublicKeyBytes),
+/* harmony export */   GW: () => (/* binding */ signSecond),
+/* harmony export */   Iy: () => (/* binding */ SecondKeyUnavailable),
+/* harmony export */   Jr: () => (/* binding */ SECOND_KEY_ALGORITHM),
+/* harmony export */   RL: () => (/* binding */ isSecondPrivateKey)
+/* harmony export */ });
+/* unused harmony exports encodeBase64, strictBase64, algorithmOf, rawPublicKey, spkiFromRaw, pkcs8FromSeed, canSignSecond, secondPublicFromPrivate, registerLibraryVerifier, secondKeyEngine */
+/**
+ * provenance-protocol — the second signature's algorithm, ML-DSA-65 (FIPS 204)
+ *
+ * Pure ML-DSA with an empty context. Public keys are SPKI DER (RFC 9881),
+ * signatures are the raw 3,309 bytes. This module holds the encodings and finds
+ * something able to compute: Node's own crypto (24.6 or later), or, for
+ * checking only, a verifier registered by './second-key-library.js'.
+ *
+ * It never signs with a library. Code that signs runs beside the first key.
+ */
+
+const SECOND_KEY_ALGORITHM = 'ml-dsa-65';
+
+const hex = (s) => Uint8Array.from(s.match(/../g), (x) => parseInt(x, 16));
+/** SEQUENCE { SEQUENCE { OID 2.16.840.1.101.3.4.3.18 }, BIT STRING } */
+const SPKI_PREFIX = hex('308207b2300b0609608648016503040312038207a100');
+const PUBLIC_KEY_BYTES = 1952;
+const SIGNATURE_BYTES = 3309;
+/** PKCS8 holding the 32-byte seed only, the form RFC 9881 recommends. */
+const PKCS8_SEED_PREFIX = hex('3034020100300b060960864801650304031204228020');
+const ED25519_SPKI_PREFIX = hex('302a300506032b6570032100');
+
+/** This computer has nothing that can compute ML-DSA. Not a verdict on any document. */
+class SecondKeyUnavailable extends Error {
+  constructor(what = 'check') {
+    super(what === 'sign'
+      ? 'Signing with a second key needs Node 24.6 or later. Nothing was signed.'
+      : 'The second signature could not be checked on this computer: that needs Node 24.6 or later.');
+    this.name = 'SecondKeyUnavailable';
+    this.code = 'SECOND_KEY_UNAVAILABLE';
+  }
+}
+
+const startsWith = (bytes, prefix) => prefix.every((b, i) => bytes[i] === b);
+
+function decode(value) {
+  const binary = atob(value);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+function encodeBase64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(s);
+}
+
+/**
+ * Base64 in its one accepted form: standard alphabet, padded, no whitespace,
+ * no stray bits. Two spellings of one signature would be two documents.
+ */
+function strictBase64(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+    throw new Error('not standard, padded base64');
+  }
+  const bytes = decode(value);
+  if (encodeBase64(bytes) !== value) throw new Error('not canonical base64');
+  return bytes;
+}
+
+/** Which signature method a public key belongs to, read from the key itself; null when neither. */
+function algorithmOf(publicKeyBase64) {
+  let b;
+  try { b = decode(String(publicKeyBase64).replace(/\s+/g, '')); } catch { return null; }
+  if (b.length === ED25519_SPKI_PREFIX.length + 32 && startsWith(b, ED25519_SPKI_PREFIX)) return 'ed25519';
+  if (b.length === SPKI_PREFIX.length + PUBLIC_KEY_BYTES && startsWith(b, SPKI_PREFIX)) return SECOND_KEY_ALGORITHM;
+  return null;
+}
+
+/** Throws unless this is an ML-DSA-65 public key in its one accepted encoding. */
+function secondPublicKeyBytes(publicKeyBase64) {
+  const b = strictBase64(publicKeyBase64);
+  if (b.length !== SPKI_PREFIX.length + PUBLIC_KEY_BYTES || !startsWith(b, SPKI_PREFIX)) throw new Error('not an ML-DSA-65 public key');
+  return b;
+}
+
+const rawPublicKey = (spki) => spki.subarray(SPKI_PREFIX.length);
+const spkiFromRaw = (raw) => { const out = new Uint8Array(SPKI_PREFIX.length + raw.length); out.set(SPKI_PREFIX); out.set(raw, SPKI_PREFIX.length); return out; };
+const isSecondPrivateKey = (bytes) => bytes.length === PKCS8_SEED_PREFIX.length + 32 && startsWith(bytes, PKCS8_SEED_PREFIX);
+const pkcs8FromSeed = (seed) => { const out = new Uint8Array(PKCS8_SEED_PREFIX.length + 32); out.set(PKCS8_SEED_PREFIX); out.set(seed, PKCS8_SEED_PREFIX.length); return out; };
+
+// Reached without an import statement, so this file still loads in a browser.
+const nodeCrypto = () => { try { return globalThis.process?.getBuiltinModule?.('node:crypto') ?? null; } catch { return null; } };
+
+let native; // undefined until looked for
+/** Node's own ML-DSA, or null. Judged by what the runtime says the key is, not by a version number. */
+function builtIn() {
+  if (native !== undefined) return native;
+  const c = nodeCrypto();
+  try {
+    const key = c.createPublicKey({ key: Buffer.from(spkiFromRaw(new Uint8Array(PUBLIC_KEY_BYTES))), format: 'der', type: 'spki' });
+    native = key.asymmetricKeyType === SECOND_KEY_ALGORITHM ? c : null;
+  } catch { native = null; }
+  return native;
+}
+
+/** Can this computer sign with a second key? Only Node's own code ever does (24.6 or later). */
+const canSignSecond = () => Boolean(builtIn());
+
+/** Sign with an ML-DSA-65 key (PKCS8 DER holding the seed). Hedged, as FIPS 204 prefers. */
+function signSecond(pkcs8, message) {
+  const c = builtIn();
+  if (!c) throw new SecondKeyUnavailable('sign');
+  return encodeBase64(c.sign(null, message, c.createPrivateKey({ key: Buffer.from(pkcs8), format: 'der', type: 'pkcs8' })));
+}
+
+/** The public half of an ML-DSA-65 private key, as base64 SPKI DER. */
+function secondPublicFromPrivate(pkcs8) {
+  const c = builtIn();
+  if (!c) throw new SecondKeyUnavailable('sign');
+  return encodeBase64(c.createPublicKey(c.createPrivateKey({ key: Buffer.from(pkcs8), format: 'der', type: 'pkcs8' })).export({ type: 'spki', format: 'der' }));
+}
+
+let library = null;
+/** Used by './second-key-library.js'. Checking only: there is no way to register a signer. */
+function registerLibraryVerifier(verify) { library = verify; }
+
+/** What will check a second signature here: 'built-in', 'library', or null for nothing. */
+function secondKeyEngine() {
+  return builtIn() ? 'built-in' : library ? 'library' : null;
+}
+
+/**
+ * @returns {boolean} whether the signature verifies. False for one of the wrong length or spelling.
+ * @throws {SecondKeyUnavailable} when nothing here can compute it
+ */
+function verifySecond(publicKeyBase64, signatureBase64, message) {
+  const spki = secondPublicKeyBytes(publicKeyBase64);
+  let signature;
+  try { signature = strictBase64(signatureBase64); } catch { return false; }
+  if (signature.length !== SIGNATURE_BYTES) return false;
+  const c = builtIn();
+  if (c) {
+    const key = c.createPublicKey({ key: Buffer.from(spki), format: 'der', type: 'spki' });
+    return c.verify(null, message, key, signature);
+  }
+  if (!library) throw new SecondKeyUnavailable('check');
+  return library(signature, message, rawPublicKey(spki));
+}
+
+
+/***/ }),
+
+/***/ 1904:
 /***/ ((__unused_webpack___webpack_module__, __webpack_exports__, __webpack_require__) => {
 
 
@@ -233,7 +418,7 @@ __webpack_require__.d(__webpack_exports__, {
   verifyDeclaration: () => (/* binding */ verifyDeclaration)
 });
 
-// UNUSED EXPORTS: checkDecisionBasis, checkDeclaration, checkInteropLinks, checkPins, locateDeclaration, locateIndex, openDeliveredDeclaration, parseProvenanceId, readIndex, verifyAgentChallenge, verifyAgentRevocation, verifyAttestation, verifyAttestationWithdrawal, verifyChallenge, verifyNotice, verifyRevocation
+// UNUSED EXPORTS: SECOND_KEY_ALGORITHM, SIGNATURE_METHODS, SecondKeyUnavailable, checkDecisionBasis, checkDeclaration, checkInteropLinks, checkPins, continuityOf, keyHistoryDigest, keyHistoryLocation, locateDeclaration, locateIndex, openDeliveredDeclaration, parseProvenanceId, readIndex, readIssuer, secondKeyEngine, verifyAgentChallenge, verifyAgentRevocation, verifyAttestation, verifyAttestationWithdrawal, verifyChallenge, verifyKeyHistory, verifyNotice, verifyRevocation
 
 ;// CONCATENATED MODULE: ./node_modules/provenance-protocol/src/compare.js
 /**
@@ -253,6 +438,9 @@ __webpack_require__.d(__webpack_exports__, {
 
 const TRAINING_ORDER = (/* unused pure expression or super */ null && (['none', 'opt_in', 'opt_out', 'yes']));
 const IGNORED = new Set(['identity.signature']);
+/** Compared as one thing: a second key is added, removed or replaced, never "its algorithm appeared". */
+const SECOND_KEY = 'identity.second_key';
+const withoutSignature = (v) => { if (!isObject(v)) return v; const { signature: _own, ...rest } = v; return rest; };
 
 function isObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -337,6 +525,8 @@ function scalarDirection(field, from, to) {
       return b < a ? 'weakened' : b > a ? 'strengthened' : 'neutral';
     }
     case 'identity.public_key':
+    case SECOND_KEY:
+    case 'key_history':
     case 'provenance_id':
       // Not a promise changing, but everything rests on it: a changed key is a
       // rotation or an impostor until a rotation notice says which.
@@ -402,6 +592,7 @@ function compareLists(field, a = [], b = [], out) {
 }
 
 function walk(path, a, b, out) {
+  if (path === SECOND_KEY) { a = withoutSignature(a); b = withoutSignature(b); }
   if (IGNORED.has(path) || same(a, b)) return;
 
   if (Array.isArray(a) || Array.isArray(b)) {
@@ -411,7 +602,7 @@ function walk(path, a, b, out) {
     }
   }
 
-  if ((a === undefined || isObject(a)) && (b === undefined || isObject(b)) && (isObject(a) || isObject(b))) {
+  if (path !== SECOND_KEY && (a === undefined || isObject(a)) && (b === undefined || isObject(b)) && (isObject(a) || isObject(b))) {
     const keys = new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})]);
     for (const k of [...keys].sort()) walk(path ? `${path}.${k}` : k, a?.[k], b?.[k], out);
     return;
@@ -434,14 +625,15 @@ function removedScalarDirection(path, value) {
   // Any stated limit on training or retention, withdrawn, leaves the customer with no promise at all.
   if (path === 'data.training_use' && value !== 'yes') return 'weakened';
   if (path === 'data.retention') return 'weakened';
-  if (path === 'identity.public_key' || path === 'provenance_id') return 'weakened';
+  // Without its second key a declaration is easier to forge; without its key history, earlier signatures cannot be placed.
+  if (['identity.public_key', 'provenance_id', SECOND_KEY, 'key_history'].includes(path)) return 'weakened';
   return 'neutral';
 }
 
 function addedScalarDirection(path, value) {
   if (path === 'changes.notice_period' || (path === 'oversight.pausable_by_customer' && value === true)) return 'strengthened';
   if (path === 'data.training_use' && value !== 'yes') return 'strengthened';
-  if (path === 'data.retention') return 'strengthened';
+  if (path === 'data.retention' || path === SECOND_KEY) return 'strengthened';
   return 'neutral';
 }
 
@@ -481,6 +673,231 @@ function compare_compareDeclarations(before, after) {
 
 // EXTERNAL MODULE: ./node_modules/provenance-protocol/src/canonical.js
 var canonical = __webpack_require__(1044);
+// EXTERNAL MODULE: ./node_modules/provenance-protocol/src/mldsa.js
+var mldsa = __webpack_require__(3845);
+;// CONCATENATED MODULE: ./node_modules/provenance-protocol/src/signatures.js
+/**
+ * provenance-protocol — what one or two signatures amount to
+ *
+ * Every document that can carry two signatures is judged here, by one ordered
+ * table (SPEC.md, "Two signatures"). The first row that applies decides, so two
+ * implementations give the same answer to the same document.
+ */
+
+
+
+/** The signature methods this version knows. */
+const SIGNATURE_METHODS = ['ed25519', mldsa/* SECOND_KEY_ALGORITHM */.Jr];
+
+/** The methods a caller no longer relies on. An unknown name is a mistake, never ignored. */
+function signatures_distrustSet(distrust) {
+  if (distrust === undefined || distrust === null) return new Set();
+  if (!Array.isArray(distrust)) throw new TypeError(`distrust must be a list of ${SIGNATURE_METHODS.join(', ')}`);
+  for (const m of distrust) if (!SIGNATURE_METHODS.includes(m)) throw new TypeError(`distrust: ${JSON.stringify(m)} is not a signature method known here (${SIGNATURE_METHODS.join(', ')})`);
+  return new Set(distrust);
+}
+
+function signatures_subtle() {
+  const s = globalThis.crypto?.subtle;
+  if (!s) throw new Error('Web Crypto API (crypto.subtle) not available');
+  return s;
+}
+
+function signatures_fromBase64(value) {
+  if (typeof value !== 'string' || value.length === 0) throw new Error('not base64');
+  // atob is available in browsers and Node 18+; avoids depending on Buffer.
+  const binary = atob(value.replace(/\s+/g, ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function signatures_toHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function signatures_verifyEd25519(publicKeyBase64, signatureBase64, message) {
+  const key = await signatures_subtle().importKey('spki', signatures_fromBase64(publicKeyBase64), { name: 'Ed25519' }, false, ['verify']);
+  return signatures_subtle().verify('Ed25519', key, signatures_fromBase64(signatureBase64), new TextEncoder().encode(message));
+}
+
+/**
+ * One signature on its own: 'verified', 'wrong', 'missing', 'not-relied-on' or 'not-checked'.
+ *
+ * @param {{ role: 'first'|'second', algorithm: string, publicKey: string|null, signature: string|null, keyFingerprint?: string|null }} slot
+ */
+async function signatures_checkOne(slot, message, distrust) {
+  const { role, algorithm, publicKey, signature, keyFingerprint = null } = slot;
+  const is = (result, detail = null) => ({ role, algorithm, keyFingerprint, result, detail });
+  if (distrust.has(algorithm)) return is('not-relied-on');
+  if (!signature) return is('missing');
+  if (!publicKey) return is('not-checked', 'key');
+  try {
+    const good = algorithm === mldsa/* SECOND_KEY_ALGORITHM */.Jr
+      ? (0,mldsa/* verifySecond */.AP)(publicKey, signature, new TextEncoder().encode(message))
+      : await signatures_verifyEd25519(publicKey, signature, message);
+    return is(good ? 'verified' : 'wrong');
+  } catch (e) {
+    return e instanceof mldsa/* SecondKeyUnavailable */.Iy ? is('not-checked', 'runtime') : is('wrong', 'malformed');
+  }
+}
+
+/**
+ * The overall answer. `checked` comes from checkOne; `standing` says, per role,
+ * what the issuer's key history says of the key: 'current' (also when there is
+ * no history and it is the declared key), 'earlier', 'unlisted', 'outside'
+ * (dated when the key was not in use), 'stolen', or 'stolen-later' (reported
+ * stolen, but the document is known to have existed before that).
+ *
+ * @returns {{ status: 'valid'|'invalid'|'unchecked', code: string, reason: string|null, signedBy: 'one'|'both'|'one-of-two'|null, earlierKey: boolean, stolenLater: boolean }}
+ */
+function signatures_overall(checked, { distrust, history = 'none', historyReason = null, standing = {}, secondRequired = false, noun = 'document' } = {}) {
+  const say = (status, code, reason, extra = {}) => ({ status, code, reason, signedBy: null, earlierKey: false, stolenLater: false, ...extra });
+  const relied = checked.filter((c) => c.result !== 'not-relied-on');
+  const present = relied.filter((c) => c.result !== 'missing');
+  if (!present.length) {
+    return say('unchecked', 'not-relied-on', 'Could not be checked: it carries no signature by a method you still rely on');
+  }
+  const wrong = present.find((c) => c.result === 'wrong');
+  if (wrong) return say('invalid', 'wrong-signature', wrong.role === 'second' ? 'The second signature does not verify' : 'Signature does not verify');
+  if (present.some((c) => c.detail === 'runtime')) return say('unchecked', 'runtime', new mldsa/* SecondKeyUnavailable */.Iy('check').message);
+  if (history === 'unusable') return say('unchecked', 'history-unusable', `The issuer's key history could not be used: ${historyReason}`);
+  for (const c of present) {
+    if (standing[c.role] === 'unlisted' || c.detail === 'key') return say('invalid', 'key-not-issuers', `The ${c.role} signature names a key that is not the issuer's`);
+    if (standing[c.role] === 'outside') return say('invalid', 'key-not-issuers', `The ${c.role} signature is by a key that was not in use at the date the ${noun} states`);
+  }
+  const usable = present.filter((c) => standing[c.role] !== 'stolen');
+  if (!usable.length) {
+    return say('unchecked', 'key-stolen', `Its key was later reported compromised, and nothing shows that the ${noun} existed before that`);
+  }
+  const second = checked.find((c) => c.role === 'second');
+  if (secondRequired && !distrust.has(mldsa/* SECOND_KEY_ALGORITHM */.Jr) && (!second || second.result === 'missing')) {
+    return say('invalid', 'second-missing', 'The second signature that the issuer requires for this is missing');
+  }
+  return say('valid', 'ok', null, {
+    signedBy: !second || second.result === 'missing' ? 'one' : usable.length === 2 ? 'both' : 'one-of-two',
+    earlierKey: usable.some((c) => standing[c.role] === 'earlier'),
+    stolenLater: usable.every((c) => standing[c.role] === 'stolen-later'),
+  });
+}
+
+;// CONCATENATED MODULE: ./node_modules/provenance-protocol/src/history.js
+/**
+ * provenance-protocol — an issuer's key history
+ *
+ * A signature proves which key made it. Whether that key was the issuer's when
+ * the document says it was signed is a second question, and the issuer's
+ * present declaration cannot answer it once a key has changed. The key history
+ * (SPEC.md, "Key history") does: every key, from when to when, and how it ended.
+ *
+ * Offline. The caller fetches; nothing here does.
+ */
+
+
+
+
+
+const KNOWN_VERSIONS = (/* unused pure expression or super */ null && (['0.1']));
+const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+const time = (v) => (typeof v === 'string' && TIME.test(v) && !Number.isNaN(Date.parse(v)) ? Date.parse(v) : null);
+const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const fingerprintOf = async (b64) => toHex(new Uint8Array(await subtle().digest('SHA-256', fromBase64(b64))));
+
+/** SHA-256 of what a key history signs, as `sha256:<hex>`. Keep it with the sequence to notice a history that was rewritten. */
+async function keyHistoryDigest(history) {
+  return `sha256:${toHex(new Uint8Array(await subtle().digest('SHA-256', new TextEncoder().encode(keyHistorySigningPayload(history)))))}`;
+}
+
+async function readKeys(keys) {
+  if (!Array.isArray(keys) || !keys.length) throw new Error('it lists no keys');
+  const out = [];
+  for (const [i, k] of keys.entries()) {
+    const at = `key ${i + 1}`;
+    if (!isPlain(k)) throw new Error(`${at} is not an object`);
+    if (k.role !== 'first' && k.role !== 'second') throw new Error(`${at} has no known role`);
+    const wanted = k.role === 'second' ? [SECOND_KEY_ALGORITHM] : ['ed25519', SECOND_KEY_ALGORITHM];
+    if (!wanted.includes(k.algorithm) || algorithmOf(k.public_key) !== k.algorithm) throw new Error(`${at} is not a ${k.role} key of the method it names`);
+    if (k.algorithm === SECOND_KEY_ALGORITHM) secondPublicKeyBytes(k.public_key);
+    if (await fingerprintOf(k.public_key) !== k.key_fingerprint) throw new Error(`${at} has a fingerprint that is not its own`);
+    const from = time(k.valid_from), to = 'valid_to' in k ? time(k.valid_to) : undefined;
+    if (from === null || to === null || (to !== undefined && to < from)) throw new Error(`${at} has dates that make no sense`);
+    if ((to === undefined) !== (k.ended === undefined)) throw new Error(`${at} must say both when and how it ended, or neither`);
+    if (k.ended !== undefined && !['rotated', 'lost', 'compromised'].includes(k.ended)) throw new Error(`${at} ended in a way not known here`);
+    const compromised = 'compromised_at' in k ? time(k.compromised_at) : undefined;
+    if ((k.ended === 'compromised') !== (compromised !== undefined) || compromised === null) throw new Error(`${at}: compromised_at goes with ended: compromised, and only with it`);
+    out.push({ role: k.role, algorithm: k.algorithm, publicKey: k.public_key, fingerprint: k.key_fingerprint, from, to: to ?? null, ended: k.ended ?? null, compromisedAt: compromised ?? null });
+  }
+  if (new Set(out.map((k) => k.fingerprint)).size !== out.length) throw new Error('it lists one key twice');
+  const current = (role) => out.filter((k) => k.role === role && k.ended === null);
+  if (current('first').length !== 1) throw new Error('it must name exactly one current first key');
+  if (current('second').length > 1) throw new Error('it names more than one current second key');
+  return out;
+}
+
+/**
+ * Whether a key history can be used, and what it says.
+ *
+ * Usable means: a format known here, about this issuer, well formed, its
+ * current keys agree with the issuer's own declaration, signed by every current
+ * key whose method the caller relies on, and not older than one already seen.
+ *
+ * @param {object} history
+ * @param {object} options
+ * @param {string} options.provenanceId     The issuer, from its verified declaration
+ * @param {string} options.publicKey        The first key that declaration names
+ * @param {string|null} [options.secondPublicKey]  The second key it names, if any
+ * @param {{ sequence: number, digest?: string }} [options.known]  What you kept from the last history you saw
+ * @param {string[]} [options.distrust]
+ */
+async function history_verifyKeyHistory(history, { provenanceId, publicKey, secondPublicKey = null, known, distrust } = {}) {
+  const off = distrustSet(distrust);
+  const no = (reason, extra = {}) => ({ usable: false, reason, keys: [], secondRequired: [], sequence: null, updatedAt: null, runtime: false, ...extra });
+  if (!isPlain(history)) return no('it is not a key history');
+  if (!KNOWN_VERSIONS.includes(history.key_history)) return no(`its format, ${JSON.stringify(history.key_history ?? null)}, is not known to this version of the tool`);
+  if (history.provenance_id !== provenanceId) return no('it is about another issuer');
+  if (!Number.isInteger(history.sequence) || history.sequence < 1) return no('it has no sequence number');
+  if (time(history.updated_at) === null) return no('it has no usable date');
+  let keys;
+  try { keys = await readKeys(history.keys); } catch (e) { return no(e.message); }
+  const required = history.second_required ?? [];
+  if ('second_required' in history && !Array.isArray(required)) return no('second_required is not a list');
+  if (!required.every((r) => isPlain(r) && typeof r.kind === 'string' && r.kind && time(r.from) !== null)) return no('second_required is malformed');
+
+  const first = keys.find((k) => k.role === 'first' && k.ended === null);
+  const second = keys.find((k) => k.role === 'second' && k.ended === null) ?? null;
+  if (first.publicKey !== publicKey) return no('the first key it calls current is not the one in the issuer\'s declaration');
+  if (secondPublicKey && second?.publicKey !== secondPublicKey) return no('the second key it calls current is not the one in the issuer\'s declaration');
+  if (second && (!isPlain(history.second_signature) || history.second_signature.key_fingerprint !== second.fingerprint || history.second_signature.algorithm !== second.algorithm) && !off.has(second.algorithm)) {
+    return no('it lists a second key and is not signed by it');
+  }
+
+  let payload;
+  try { payload = keyHistorySigningPayload(history); } catch (e) { return no(e.message); }
+  const checked = [await checkOne({ role: 'first', algorithm: first.algorithm, publicKey: first.publicKey, signature: history.signature, keyFingerprint: first.fingerprint }, payload, off)];
+  if (second) checked.push(await checkOne({ role: 'second', algorithm: second.algorithm, publicKey: second.publicKey, signature: history.second_signature?.signature, keyFingerprint: second.fingerprint }, payload, off));
+  if (checked.some((c) => c.result === 'missing')) return no('a signature is missing');
+  const v = overall(checked, { distrust: off });
+  if (v.status !== 'valid') return no(v.code === 'runtime' ? v.reason : 'its signature does not verify', { runtime: v.code === 'runtime' });
+  // Once Ed25519 is no longer relied on, only a second key learned from the declaration itself vouches for a history:
+  // otherwise anyone who can forge the first signature could list a second key of their own.
+  if (off.has(first.algorithm) && !secondPublicKey) return no('the issuer\'s declaration names no second key, and the first key\'s method is not relied on');
+
+  if (known) {
+    if (history.sequence < known.sequence) return no(`it is older than one already seen (${history.sequence}, seen ${known.sequence})`);
+    if (history.sequence === known.sequence && known.digest && await keyHistoryDigest(history) !== known.digest) return no('it differs from one already seen under the same number');
+  }
+  return { usable: true, reason: null, keys, secondRequired: required.map((r) => ({ kind: r.kind, from: Date.parse(r.from) })), sequence: history.sequence, updatedAt: history.updated_at, runtime: false };
+}
+
+/** What the history says of a key at a date. `existedBefore`: outside evidence, if any, of when the document already existed. */
+function history_keyStanding(issuer, role, fingerprint, issuedAt, existedBefore = null) {
+  const k = issuer.keys.find((x) => x.role === role && x.fingerprint === fingerprint);
+  if (!k) return 'unlisted';
+  if (issuedAt < k.from || (k.to !== null && issuedAt > k.to)) return 'outside';
+  if (k.ended === 'compromised') return existedBefore !== null && existedBefore < k.compromisedAt ? 'stolen-later' : 'stolen';
+  return k.ended === null ? 'current' : 'earlier';
+}
+
 ;// CONCATENATED MODULE: ./node_modules/provenance-protocol/src/verify.js
 /**
  * provenance-protocol — offline verification
@@ -503,7 +920,14 @@ var canonical = __webpack_require__(1044);
 
 
 
-/** Signature algorithm. Ed25519 in every spec version so far. */
+
+
+
+
+
+
+
+/** The first key's algorithm, and the only one before spec 0.4. */
 const ALGORITHM = 'ed25519';
 
 /**
@@ -516,41 +940,26 @@ const ALGORITHM = 'ed25519';
  *   0.2 — signs the canonical form of the whole declaration. Any change to any
  *         field breaks it.
  */
-const SIGNATURE_COVERAGE = { '0.1': 'identity', '0.2': 'declaration', '0.3': 'declaration' };
+const SIGNATURE_COVERAGE = { '0.1': 'identity', '0.2': 'declaration', '0.3': 'declaration', '0.4': 'declaration' };
 
-function subtle() {
-  const s = globalThis.crypto?.subtle;
-  if (!s) throw new Error('Web Crypto API (crypto.subtle) not available');
-  return s;
+/**
+ * Is this format version newer than the ones known here? A newer version is not
+ * a bad document: it cannot be checked by this version of the tool, and saying
+ * "invalid" would call a correct document a forgery.
+ */
+function isNewer(version, known) {
+  const m = typeof version === 'string' ? /^(\d{1,4})\.(\d{1,4})$/.exec(version) : null;
+  if (!m) return false;
+  const rank = (v) => { const [a, b] = v.split('.').map(Number); return a * 10000 + b; };
+  return Number(m[1]) * 10000 + Number(m[2]) > Math.max(...known.map(rank));
 }
+const UPDATE = 'Update this tool and check again; nothing was found wrong with the document itself.';
 
-function fromBase64(value) {
-  if (typeof value !== 'string' || value.length === 0) throw new Error('not base64');
-  // atob is available in browsers and Node 18+; avoids depending on Buffer.
-  const binary = atob(value.replace(/\s+/g, ''));
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-function toHex(bytes) {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function verifyEd25519(publicKeyBase64, signatureBase64, message) {
-  const key = await subtle().importKey(
-    'spki',
-    fromBase64(publicKeyBase64),
-    { name: 'Ed25519' },
-    false,
-    ['verify']
-  );
-  return subtle().verify(
-    'Ed25519',
-    key,
-    fromBase64(signatureBase64),
-    new TextEncoder().encode(message)
-  );
+async function isEd25519PublicKey(publicKeyBase64) {
+  try {
+    await subtle().importKey('spki', fromBase64(publicKeyBase64), { name: 'Ed25519' }, false, ['verify']);
+    return true;
+  } catch { return false; }
 }
 
 /**
@@ -564,8 +973,8 @@ async function verifyEd25519(publicKeyBase64, signatureBase64, message) {
  * @returns {Promise<string>}
  */
 async function keyFingerprint(publicKeyBase64) {
-  const digest = await subtle().digest('SHA-256', fromBase64(publicKeyBase64));
-  return toHex(new Uint8Array(digest));
+  const digest = await signatures_subtle().digest('SHA-256', signatures_fromBase64(publicKeyBase64));
+  return signatures_toHex(new Uint8Array(digest));
 }
 
 /**
@@ -671,9 +1080,14 @@ function checkLocation(provenanceId, retrievedFrom) {
  * @param {object} declaration  Parsed PROVENANCE.yml
  * @param {object} [options]
  * @param {string} [options.retrievedFrom]  URL the declaration was fetched from
+ * @param {string[]} [options.distrust]     Signature methods you no longer rely on. Signatures
+ *        by them count for nothing: good, bad or missing.
+ * @param {{ first: string, second?: string|null }} [options.acceptedKeys]  Fingerprints accepted
+ *        earlier for this id; `continuity` then says how the present keys relate to them.
  * @returns {Promise<{
  *   signed: boolean,
  *   valid: boolean,
+ *   status: 'valid' | 'invalid' | 'unchecked',
  *   reason: string | null,
  *   provenanceId: string | null,
  *   publicKey: string | null,
@@ -685,16 +1099,12 @@ function checkLocation(provenanceId, retrievedFrom) {
  */
 async function verifyDeclaration(declaration, options = {}) {
   const base = {
-    signed: false,
-    valid: false,
-    reason: null,
-    provenanceId: null,
-    publicKey: null,
-    fingerprint: null,
-    location: 'unchecked',
-    coverage: null,
-    trustworthy: false,
+    signed: false, valid: false, status: 'invalid', code: 'malformed', reason: null,
+    provenanceId: null, publicKey: null, fingerprint: null, secondPublicKey: null, secondFingerprint: null,
+    signatures: [], signedBy: null, continuity: null,
+    location: 'unchecked', coverage: null, trustworthy: false,
   };
+  const distrust = signatures_distrustSet(options.distrust);
 
   if (declaration === null || typeof declaration !== 'object') {
     return { ...base, reason: 'Declaration must be a parsed object' };
@@ -715,29 +1125,55 @@ async function verifyDeclaration(declaration, options = {}) {
 
   const result = { ...base, provenanceId, publicKey, location };
 
-  if (!identity) return { ...result, reason: 'No identity block' };
+  // Before anything else is judged: a newer format may have rules this version does not know.
+  if (isNewer(declaration.provenance, Object.keys(SIGNATURE_COVERAGE))) {
+    return { ...result, signed: signature !== null, status: 'unchecked', code: 'newer-format',
+      reason: `Could not be checked: spec version ${declaration.provenance} is newer than this verifier. ${UPDATE}` };
+  }
+
+  if (!identity) return { ...result, code: 'unsigned', reason: 'No identity block' };
   if (!publicKey) return { ...result, reason: 'identity.public_key is missing' };
 
-  const algorithm = identity.algorithm ?? ALGORITHM;
-  if (String(algorithm).toLowerCase() !== ALGORITHM) {
-    return { ...result, reason: `Unsupported algorithm: ${algorithm}` };
+  const specVersion = typeof declaration.provenance === 'string' ? declaration.provenance : '0.1';
+  const two = specVersion === '0.4';
+  const algorithm = two ? identity.algorithm ?? ALGORITHM : String(identity.algorithm ?? ALGORITHM).toLowerCase();
+  // ML-DSA alone is for the day Ed25519 can no longer be relied on, and only a caller can say that day has come.
+  const alone = two && algorithm === mldsa/* SECOND_KEY_ALGORITHM */.Jr;
+  if (algorithm !== ALGORITHM && !alone) {
+    return { ...result, reason: `Unsupported algorithm: ${identity.algorithm}` };
+  }
+  if (alone && (!distrust.has(ALGORITHM) || 'second_key' in identity)) {
+    return { ...result, reason: `identity.algorithm ${mldsa/* SECOND_KEY_ALGORITHM */.Jr} is accepted only on its own, and only by a checker that no longer relies on ${ALGORITHM}` };
   }
 
   try {
+    if (alone) (0,mldsa/* secondPublicKeyBytes */.C$)(publicKey);
     result.fingerprint = await keyFingerprint(publicKey);
   } catch {
-    return { ...result, reason: 'identity.public_key is not a valid Ed25519 key' };
+    return { ...result, reason: alone ? 'identity.public_key is not a valid ML-DSA-65 key' : 'identity.public_key is not a valid Ed25519 key' };
+  }
+
+  const second = identity.second_key;
+  if (second !== undefined) {
+    if (!two) return { ...result, reason: `identity.second_key needs spec version 0.4; this declaration says ${specVersion}` };
+    const why = second === null || typeof second !== 'object' || Array.isArray(second) ? 'must be an object'
+      : second.algorithm !== mldsa/* SECOND_KEY_ALGORITHM */.Jr ? `must name the algorithm ${mldsa/* SECOND_KEY_ALGORITHM */.Jr}`
+      : typeof second.public_key !== 'string' ? 'has no public_key'
+      : typeof second.signature !== 'string' && !distrust.has(mldsa/* SECOND_KEY_ALGORITHM */.Jr) ? 'has no signature: once a second key is named, both signatures are required' : null;
+    if (why) return { ...result, signed: signature !== null, reason: `identity.second_key ${why}` };
+    try { (0,mldsa/* secondPublicKeyBytes */.C$)(second.public_key); } catch { return { ...result, signed: signature !== null, reason: 'identity.second_key.public_key is not a valid ML-DSA-65 key' }; }
+    result.secondPublicKey = second.public_key;
+    result.secondFingerprint = await keyFingerprint(second.public_key);
   }
 
   // A key with no signature advertises which key to challenge later. It says
   // nothing about whether this file has been altered.
-  if (!signature) {
-    return { ...result, reason: 'identity.signature is absent — key advertised, file not attested' };
+  if (!signature && !(two && second && distrust.has(ALGORITHM))) {
+    return { ...result, code: 'unsigned', reason: 'identity.signature is absent — key advertised, file not attested' };
   }
   result.signed = true;
 
-  const declaredVersion = typeof declaration.provenance === 'string' ? declaration.provenance : '0.1';
-  if (!provenanceId && declaredVersion === '0.1') {
+  if (!provenanceId && specVersion === '0.1') {
     // The 0.1 payload is built from provenance_id, so without it there is
     // nothing to verify. A 0.2 signature covers the whole declaration and does
     // not need it (though the location check still does).
@@ -746,7 +1182,6 @@ async function verifyDeclaration(declaration, options = {}) {
 
   // What the signature covers depends on the spec version the declaration
   // declares, so the payload is built differently for each.
-  const specVersion = typeof declaration.provenance === 'string' ? declaration.provenance : '0.1';
   const coverage = SIGNATURE_COVERAGE[specVersion];
   if (!coverage) {
     return {
@@ -766,15 +1201,16 @@ async function verifyDeclaration(declaration, options = {}) {
     return { ...result, reason: `Declaration cannot be canonicalised: ${e.message}` };
   }
 
-  let valid;
-  try {
-    valid = await verifyEd25519(publicKey, signature, payload);
-  } catch {
-    return { ...result, reason: 'identity.signature is malformed' };
+  const checked = [await signatures_checkOne({ role: 'first', algorithm, publicKey, signature, keyFingerprint: result.fingerprint }, payload, distrust)];
+  if (second) checked.push(await signatures_checkOne({ role: 'second', algorithm: mldsa/* SECOND_KEY_ALGORITHM */.Jr, publicKey: second.public_key, signature: second.signature, keyFingerprint: result.secondFingerprint }, payload, distrust));
+  result.signatures = checked;
+  const v = signatures_overall(checked, { distrust, noun: 'declaration' });
+  result.status = v.status; result.code = v.code; result.signedBy = v.signedBy;
+  if (v.status !== 'valid') {
+    return { ...result, reason: checked[0].detail === 'malformed' ? 'identity.signature is malformed' : v.reason };
   }
 
-  if (!valid) return { ...result, reason: 'Signature does not verify' };
-
+  if (options.acceptedKeys) result.continuity = continuityOf(options.acceptedKeys, { first: result.fingerprint, second: result.secondFingerprint });
   return {
     ...result,
     valid: true,
@@ -783,6 +1219,56 @@ async function verifyDeclaration(declaration, options = {}) {
     trustworthy: location === 'match',
     reason: location === 'match' ? null : 'Signature valid, but retrieval location was not confirmed',
   };
+}
+
+/**
+ * How the keys a declaration names now relate to the keys a checker accepted
+ * before. Separate from whether the signatures are good: a valid signature
+ * says "these keys signed this", never "these are the same people as before".
+ *
+ *   'first-seen'    nothing was accepted before
+ *   'same'          the same key or keys
+ *   'second-added'  the same first key, with a second one beside it
+ *   'rotated'       a rotation signed by every earlier key names exactly these
+ *   'broken'        anything else, a second key taken away included
+ *
+ * What to do about 'broken' is the checker's own policy.
+ *
+ * @param {{ first: string, second?: string|null }|null} accepted  fingerprints
+ * @param {{ first: string, second?: string|null }} present        fingerprints
+ * @param {object} [rotation]  the result of verifyNotice for a key-rotation, checked with the accepted keys
+ */
+function continuityOf(accepted, present, rotation = null) {
+  if (!accepted) return 'first-seen';
+  const was = { first: accepted.first, second: accepted.second ?? null }, is = { first: present.first, second: present.second ?? null };
+  if (was.first === is.first && was.second === is.second) return 'same';
+  if (was.first === is.first && was.second === null) return 'second-added';
+  if (rotation?.valid && rotation.event === 'key-rotation' && rotation.keyFingerprint === was.first && (rotation.secondFingerprint ?? null) === was.second
+      && rotation.newKeyFingerprint === is.first && (rotation.newSecondKeyFingerprint ?? null) === is.second) return 'rotated';
+  return 'broken';
+}
+
+/**
+ * Two signatures by one holder over one fixed text, for the messages that keep
+ * their present form (challenges, revocations, withdrawals). With a second key
+ * given, both must be right.
+ *
+ * @throws {SecondKeyUnavailable} when this computer cannot check the second one:
+ *         that is not the same as "wrong", so it is never returned as false
+ */
+async function bothVerify(publicKey, signature, payload, options) {
+  const distrust = distrustSet(options?.distrust);
+  const { secondPublicKey, secondSignature } = options ?? {};
+  const one = async () => { try { return await verifyEd25519(publicKey, signature, payload()); } catch { return false; } };
+  const two = () => {
+    if (typeof secondSignature !== 'string') return false;
+    try { return verifySecond(secondPublicKey, secondSignature, new TextEncoder().encode(payload())); }
+    catch (e) { if (e instanceof SecondKeyUnavailable) throw e; return false; }
+  };
+  const asked = [...(distrust.has(ALGORITHM) ? [] : [one]), ...(secondPublicKey && !distrust.has(SECOND_KEY_ALGORITHM) ? [two] : [])];
+  if (!asked.length) return false;
+  for (const f of asked) if (!(await f())) return false;
+  return true;
 }
 
 /**
@@ -796,14 +1282,13 @@ async function verifyDeclaration(declaration, options = {}) {
  * @param {string} provenanceId
  * @param {string} nonce            Single-use, unpredictable
  * @param {string} signatureBase64
+ * @param {object} [options]  For an agent with a second key: { secondPublicKey, secondSignature,
+ *        distrust }. Both signatures must then be right. Throws SecondKeyUnavailable when this
+ *        computer cannot check the second one.
  * @returns {Promise<boolean>}
  */
-async function verifyAgentChallenge(publicKeyBase64, provenanceId, nonce, signatureBase64) {
-  try {
-    return await verifyEd25519(publicKeyBase64, signatureBase64, challengePayload(provenanceId, nonce));
-  } catch {
-    return false;
-  }
+async function verifyAgentChallenge(publicKeyBase64, provenanceId, nonce, signatureBase64, options) {
+  return bothVerify(publicKeyBase64, signatureBase64, () => challengePayload(provenanceId, nonce), options);
 }
 
 /**
@@ -815,14 +1300,13 @@ async function verifyAgentChallenge(publicKeyBase64, provenanceId, nonce, signat
  * @param {string} publicKeyBase64
  * @param {string} provenanceId
  * @param {string} signatureBase64
+ * @param {object} [options]  For an agent with a second key: { secondPublicKey, secondSignature,
+ *        distrust }. Both signatures must then be right. Throws SecondKeyUnavailable when this
+ *        computer cannot check the second one.
  * @returns {Promise<boolean>}
  */
-async function verifyAgentRevocation(publicKeyBase64, provenanceId, signatureBase64) {
-  try {
-    return await verifyEd25519(publicKeyBase64, signatureBase64, revocationPayload(provenanceId));
-  } catch {
-    return false;
-  }
+async function verifyAgentRevocation(publicKeyBase64, provenanceId, signatureBase64, options) {
+  return bothVerify(publicKeyBase64, signatureBase64, () => revocationPayload(provenanceId), options);
 }
 
 /**
@@ -919,7 +1403,7 @@ function locateDeclaration(provenanceId) {
  */
 async function declarationDigest(declaration) {
   const bytes = new TextEncoder().encode((0,canonical/* declarationSigningPayload */.aK)(declaration));
-  return `sha256:${toHex(new Uint8Array(await subtle().digest('SHA-256', bytes)))}`;
+  return `sha256:${signatures_toHex(new Uint8Array(await signatures_subtle().digest('SHA-256', bytes)))}`;
 }
 
 /**
@@ -985,12 +1469,18 @@ async function checkDecisionBasis(attestation, currentDeclaration, basisDeclarat
  *        'declaration' refuses 0.1 signatures, which do not protect constraints
  * @param {string[]} [options.requireConstraints=[]]
  * @param {string[]} [options.requireCapabilities=[]]
+ * @param {string[]} [options.distrust]             Signature methods you no longer rely on
+ * @param {{ first: string, second?: string|null }} [options.acceptedKeys]  Keys accepted before;
+ *        a declaration whose keys do not continue them is refused
  * @param {string}   [options.expectedFingerprint]  Key seen before; a different one is a rotation
  * @param {object}   [options.affiliation]  For agents whose location cannot be checked publicly
  *        (internal or private services): { attestation, issuerPublicKey, now? } — an
  *        `affiliation` attestation signed by the organisation that operates the agent. When
  *        valid and bound to this agent's id and key, it stands in for the location check.
- * @returns {Promise<{ allowed: boolean, reason: string | null, verification: object, anchor: 'location'|'affiliation'|null }>}
+ *        For an organisation with two keys, pass `issuer` (from readIssuer) or `issuerSecondPublicKey`.
+ *        `vouchesFor` in the result is 'first-key' when the declaration carries a second key
+ *        that the affiliation does not name.
+ * @returns {Promise<{ allowed: boolean, reason: string | null, verification: object, anchor: 'location'|'affiliation'|null, vouchesFor?: 'first-key'|'every-key' }>}
  */
 async function checkDeclaration(declaration, options = {}) {
   const {
@@ -1003,7 +1493,7 @@ async function checkDeclaration(declaration, options = {}) {
     expectedFingerprint,
   } = options;
 
-  const verification = await verifyDeclaration(declaration, { retrievedFrom });
+  const verification = await verifyDeclaration(declaration, { retrievedFrom, distrust: options.distrust, acceptedKeys: options.acceptedKeys });
   const refuse = (reason) => ({ allowed: false, reason, verification, anchor: null });
 
   if (requireSignature) {
@@ -1017,10 +1507,12 @@ async function checkDeclaration(declaration, options = {}) {
   // for a service nobody outside can reach — the operator's organisation
   // vouching for this exact id and key.
   let anchor = verification.location === 'match' ? 'location' : null;
+  let vouchesFor;
   if (!anchor && options.affiliation) {
-    const why = await checkAffiliation(options.affiliation, verification);
-    if (why) return refuse(why);
+    const why = await checkAffiliation(options.affiliation, verification, options.distrust);
+    if (typeof why === 'string') return refuse(why);
     anchor = 'affiliation';
+    vouchesFor = why.vouchesFor;
   }
 
   if (requireLocation && !anchor) {
@@ -1036,6 +1528,9 @@ async function checkDeclaration(declaration, options = {}) {
   if (expectedFingerprint && verification.fingerprint !== expectedFingerprint) {
     return refuse('Declaration is signed with a different key than previously seen — a key rotation');
   }
+  if (verification.continuity === 'broken') {
+    return refuse('Declaration names other keys than those accepted before, and the earlier keys did not vouch for them');
+  }
 
   const constraints = Array.isArray(declaration?.constraints) ? declaration.constraints : [];
   for (const c of requireConstraints) {
@@ -1050,11 +1545,11 @@ async function checkDeclaration(declaration, options = {}) {
     if (loose.length) return refuse(`Dependencies not pinned to an exact version: ${loose.map((d) => d.provenance_id ?? d.url).join(', ')}`);
   }
 
-  return { allowed: true, reason: null, verification, anchor };
+  return { allowed: true, reason: null, verification, anchor, ...(vouchesFor ? { vouchesFor } : {}) };
 }
 
-async function checkAffiliation({ attestation, issuerPublicKey, now } = {}, verification) {
-  const r = await verifyAttestation(attestation, { issuerPublicKey, now });
+async function checkAffiliation({ attestation, issuerPublicKey, issuerSecondPublicKey, issuer, now } = {}, verification, distrust) {
+  const r = await verifyAttestation(attestation, { issuerPublicKey, issuerSecondPublicKey, issuer, now, distrust });
   if (!r.valid) return `Affiliation ${r.status}: ${r.reason}`;
   if (r.kind !== 'affiliation') return `Attestation is a ${r.kind}, not an affiliation`;
   if (r.subject?.provenance_id !== verification.provenanceId) {
@@ -1064,11 +1559,16 @@ async function checkAffiliation({ attestation, issuerPublicKey, now } = {}, veri
   if (attestation.claims?.subject_key_fingerprint !== verification.fingerprint) {
     return 'Affiliation vouches for a different key than this declaration uses';
   }
-  return null;
+  // One that names a second key is about that key too: without it, the declaration has lost it.
+  const named = attestation.claims?.subject_second_key_fingerprint ?? null;
+  if (named && named !== verification.secondFingerprint) {
+    return 'Affiliation vouches for a second key that this declaration does not carry';
+  }
+  return { vouchesFor: verification.secondFingerprint && !named ? 'first-key' : 'every-key' };
 }
 
 /** Attestation format versions this verifier understands. */
-const ATTESTATION_VERSIONS = new Set(['0.1']);
+const ATTESTATION_VERSIONS = new Set(['0.1', '0.2']);
 
 /** Tolerated clock difference between issuer and verifier. */
 const CLOCK_SKEW_MS = (/* unused pure expression or super */ null && (5 * 60 * 1000));
@@ -1082,12 +1582,82 @@ function parseTime(value) {
   return Number.isNaN(t) ? null : t;
 }
 
+/** A `second_signature` member as formats 0.2 (attestation) and 0.3 (notice) carry it; a string says what is wrong with it. */
+function readSecondSignature(v) {
+  if (v === undefined) return null;
+  if (v === null || typeof v !== 'object' || Array.isArray(v) || v.algorithm !== SECOND_KEY_ALGORITHM
+    || !/^[0-9a-f]{64}$/.test(v.key_fingerprint ?? '') || typeof v.signature !== 'string' || !v.signature) return 'second_signature';
+  return v;
+}
+
+/**
+ * Whose signatures count for an issuer, and since when: its declaration
+ * together with its key history. Give the result to verifyAttestation as
+ * `issuer`. Offline: you fetch, this reads.
+ *
+ * An issuer that keeps a key history says so in its signed declaration
+ * (`key_history`, a URL). That is what tells "never had one" from "cannot be
+ * read just now": pass `keyHistory` when you have it, and otherwise
+ * `keyHistoryProblem` saying why not. A history that exists and cannot be used
+ * makes every answer about this issuer 'unchecked'.
+ *
+ * @param {object} declaration  The issuer's declaration
+ * @param {object} [options]
+ * @param {string} [options.retrievedFrom]      Where it was fetched. Give it whenever you can.
+ * @param {object} [options.keyHistory]         The parsed document found at `declaration.key_history`
+ * @param {string} [options.keyHistoryProblem]  Why there is none, in words
+ * @param {{ sequence: number, digest?: string }} [options.known]  What you kept from an earlier history
+ * @param {string[]} [options.distrust]
+ */
+async function readIssuer(declaration, { retrievedFrom, keyHistory, keyHistoryProblem, known, distrust } = {}) {
+  const v = await verifyDeclaration(declaration, { retrievedFrom, distrust });
+  const issuer = {
+    status: v.status, code: v.code, reason: v.reason, provenanceId: v.provenanceId, location: v.location,
+    publicKey: v.publicKey, fingerprint: v.fingerprint, secondPublicKey: v.secondPublicKey, secondFingerprint: v.secondFingerprint,
+    history: 'none', historyReason: null, historyRuntime: false, keys: [], secondRequired: [], sequence: null, historyUpdatedAt: null,
+  };
+  if (!v.valid) return issuer;
+  if (v.location === 'mismatch') return { ...issuer, status: 'invalid', code: 'location', reason: 'the declaration was not served from the location its id names' };
+  const unusable = (historyReason, historyRuntime = false) => ({ ...issuer, history: 'unusable', historyReason, historyRuntime });
+  // A 0.1 signature covers the identity only, so it cannot vouch for a pointer.
+  const pointer = v.coverage === 'declaration' ? declaration.key_history : undefined;
+  if (pointer === undefined) {
+    if (known) return unusable('this issuer published one before, and its declaration no longer names it');
+    if (keyHistory !== undefined && keyHistory !== null) return unusable('the issuer\'s declaration does not name it');
+    return issuer;
+  }
+  if (!keyHistoryLocation(declaration)) return unusable('the declaration points to it at an address that cannot be the issuer\'s');
+  if (keyHistory === undefined || keyHistory === null) return unusable(keyHistoryProblem ?? 'it was not supplied');
+  const h = await verifyKeyHistory(keyHistory, { provenanceId: v.provenanceId, publicKey: v.publicKey, secondPublicKey: v.secondPublicKey, known, distrust });
+  if (!h.usable) return unusable(h.reason, h.runtime);
+  return { ...issuer, history: 'usable', keys: h.keys, secondRequired: h.secondRequired, sequence: h.sequence, historyUpdatedAt: h.updatedAt };
+}
+
+/**
+ * Where a declaration says its issuer's key history is, or null. Only https,
+ * and for a domain id only that same host.
+ *
+ * @param {object} declaration
+ * @returns {string|null}
+ */
+function keyHistoryLocation(declaration) {
+  if (typeof declaration?.key_history !== 'string') return null;
+  let url;
+  try { url = new URL(declaration.key_history); } catch { return null; }
+  if (url.protocol !== 'https:' || url.username || url.password) return null;
+  const id = parseProvenanceId(declaration.provenance_id);
+  if (id?.platform === 'domain' && url.host.toLowerCase() !== id.path.split('/')[0].toLowerCase()) return null;
+  return url.href;
+}
+
 /**
  * Verify an attestation offline: a signed statement by a third party (the
  * issuer) about an agent (the subject).
  *
- * The caller supplies the issuer's public key — normally taken from the
- * issuer's own verified declaration, and pinned. Nothing is fetched.
+ * Pass `issuer` (from readIssuer) for the whole answer: which keys were the
+ * issuer's at the date stated, and whether it requires two signatures. Pass
+ * `issuerPublicKey` alone for a narrower one, "did this key sign it?" —
+ * `scope` in the result says which question was answered. Nothing is fetched.
  *
  * `status` keeps apart outcomes that must never be confused:
  *   'valid'          genuine, and inside its validity window
@@ -1102,12 +1672,24 @@ function parseTime(value) {
  *
  * @param {object} attestation
  * @param {object} options
- * @param {string} options.issuerPublicKey  Base64 SPKI DER Ed25519 key of the issuer
+ * @param {object} [options.issuer]                 From readIssuer
+ * @param {string} [options.issuerPublicKey]        Or: a key you hold for the issuer (Base64 SPKI DER)
+ * @param {string} [options.issuerSecondPublicKey]  …and its second key. An attestation that carries two
+ *        signatures is 'unchecked' when only one key is given: one key cannot vouch for two.
+ * @param {string[]} [options.distrust]             Signature methods you no longer rely on
+ * @param {Date|number} [options.existedBefore]     Evidence of your own that this attestation already existed
+ *        at that time, such as a time stamp you trust. Matters only when its key was later reported compromised.
  * @param {Date|number} [options.now]       Defaults to the current time
  * @returns {Promise<{
  *   status: 'valid'|'expired'|'not_yet_valid'|'invalid'|'unchecked',
  *   valid: boolean,
+ *   code: string,
  *   reason: string | null,
+ *   scope: 'issuer'|'supplied-key'|null,
+ *   signatures: object[],
+ *   signedBy: 'one'|'both'|'one-of-two'|null,
+ *   earlierKey: boolean,
+ *   stolenLater: boolean,
  *   kind: string | null,
  *   issuer: string | null,
  *   subject: object | null,
@@ -1115,10 +1697,17 @@ function parseTime(value) {
  * }>}
  */
 async function verifyAttestation(attestation, options = {}) {
+  const distrust = distrustSet(options.distrust);
   const out = (status, reason, extra = {}) => ({
     status,
     valid: status === 'valid',
+    code: status === 'invalid' ? 'malformed' : status === 'unchecked' ? 'no-key' : 'ok',
     reason,
+    scope: null,
+    signatures: [],
+    signedBy: null,
+    earlierKey: false,
+    stolenLater: false,
     kind: null,
     issuer: null,
     subject: null,
@@ -1139,7 +1728,9 @@ async function verifyAttestation(attestation, options = {}) {
   };
 
   if (!ATTESTATION_VERSIONS.has(a.attestation)) {
-    return out('unchecked', `Attestation version ${a.attestation ?? '(missing)'} is not known to this verifier`, facts);
+    return out('unchecked', isNewer(a.attestation, [...ATTESTATION_VERSIONS])
+      ? `Could not be checked: attestation version ${a.attestation} is newer than this verifier. ${UPDATE}`
+      : `Attestation version ${a.attestation ?? '(missing)'} is not known to this verifier`, { ...facts, code: 'newer-format' });
   }
 
   const missing = [];
@@ -1152,7 +1743,10 @@ async function verifyAttestation(attestation, options = {}) {
   }
   if (typeof a.scope !== 'string' || !a.scope) missing.push('scope');
   if (!a.claims || typeof a.claims !== 'object' || Array.isArray(a.claims)) missing.push('claims');
-  if (typeof a.signature !== 'string' || !a.signature) missing.push('signature');
+  // Under a method that is not relied on, a missing signature is as good as any.
+  if ((typeof a.signature !== 'string' || !a.signature) && !(a.attestation === '0.2' && distrust.has(ALGORITHM))) missing.push('signature');
+  const second = a.attestation === '0.2' ? readSecondSignature(a.second_signature) : a.second_signature === undefined ? null : 'second_signature (format 0.2 only)';
+  if (typeof second === 'string') missing.push(second);
   if (missing.length) return out('invalid', `Missing or malformed: ${missing.join(', ')}`, facts);
 
   const issuedAt = parseTime(a.issued_at);
@@ -1162,28 +1756,69 @@ async function verifyAttestation(attestation, options = {}) {
   }
   if (validUntil <= issuedAt) return out('invalid', 'valid_until is not after issued_at', facts);
 
-  const { issuerPublicKey } = options;
-  if (typeof issuerPublicKey !== 'string' || !issuerPublicKey) {
-    return out('unchecked', 'No issuer public key supplied — the signature was not checked', facts);
+  const { issuer, issuerPublicKey, issuerSecondPublicKey } = options;
+  const context = { distrust, noun: 'attestation', standing: {} };
+  let firstKey = null, secondKey = null;
+  if (issuer) {
+    facts.scope = 'issuer';
+    if (issuer.status !== 'valid') return out('unchecked', `The issuer's own declaration does not check out: ${issuer.reason}`, { ...facts, code: 'issuer' });
+    if (issuer.provenanceId !== facts.issuer) return out('invalid', 'Attestation names another issuer than the one supplied', { ...facts, code: 'key-not-issuers' });
+    const existed = options.existedBefore === undefined || options.existedBefore === null ? null : Number(options.existedBefore);
+    // With no usable history, only the keys in the declaration itself are known to be the issuer's.
+    const known = issuer.history === 'usable' ? issuer.keys : [
+      { role: 'first', publicKey: issuer.publicKey, fingerprint: issuer.fingerprint },
+      ...(issuer.secondPublicKey ? [{ role: 'second', publicKey: issuer.secondPublicKey, fingerprint: issuer.secondFingerprint }] : []),
+    ];
+    const find = (role, fp) => {
+      const k = known.find((x) => x.role === role && x.fingerprint === fp) ?? null;
+      context.standing[role] = issuer.history === 'usable' ? keyStanding(issuer, role, fp, issuedAt, existed) : k ? 'current' : 'unlisted';
+      return k?.publicKey ?? null;
+    };
+    firstKey = find('first', a.issuer.key_fingerprint);
+    if (second) secondKey = find('second', second.key_fingerprint);
+    context.history = issuer.history;
+    context.historyReason = issuer.historyReason;
+    context.secondRequired = issuer.secondRequired.some((r) => r.kind === a.kind && issuedAt >= r.from);
+  } else {
+    if (typeof issuerPublicKey !== 'string' || !issuerPublicKey) {
+      return out('unchecked', 'No issuer public key supplied — the signature was not checked', facts);
+    }
+    facts.scope = 'supplied-key';
+    let fingerprint;
+    try {
+      fingerprint = await keyFingerprint(issuerPublicKey);
+    } catch {
+      return out('unchecked', 'Issuer public key is not valid base64', facts);
+    }
+    if (fingerprint !== a.issuer.key_fingerprint) {
+      return out('invalid', 'Attestation names a different issuer key than the one supplied', { ...facts, code: 'key-not-issuers' });
+    }
+    firstKey = issuerPublicKey;
+    if (second && issuerSecondPublicKey) {
+      let fp = null;
+      try { secondPublicKeyBytes(issuerSecondPublicKey); fp = await keyFingerprint(issuerSecondPublicKey); } catch { /* reported below */ }
+      if (fp !== second.key_fingerprint) return out('invalid', 'Attestation names a different second key than the one supplied', { ...facts, code: 'key-not-issuers' });
+      secondKey = issuerSecondPublicKey;
+    }
   }
 
-  let fingerprint;
-  try {
-    fingerprint = await keyFingerprint(issuerPublicKey);
-  } catch {
-    return out('unchecked', 'Issuer public key is not valid base64', facts);
+  let payload;
+  try { payload = attestationSigningPayload(a); } catch (e) { return out('invalid', `Signature could not be checked: ${e.message}`, facts); }
+  const firstMethod = firstKey && algorithmOf(firstKey) === SECOND_KEY_ALGORITHM ? SECOND_KEY_ALGORITHM : ALGORITHM;
+  if (firstMethod === SECOND_KEY_ALGORITHM && (a.attestation === '0.1' || !distrust.has(ALGORITHM))) {
+    return out('invalid', `A first key of ${SECOND_KEY_ALGORITHM} is accepted only from format 0.2, by a checker that no longer relies on ${ALGORITHM}`, facts);
   }
-  if (fingerprint !== a.issuer.key_fingerprint) {
-    return out('invalid', 'Attestation names a different issuer key than the one supplied', facts);
+  const checked = [await checkOne({ role: 'first', algorithm: firstMethod, publicKey: firstKey, signature: a.signature, keyFingerprint: a.issuer.key_fingerprint }, payload, distrust)];
+  if (second) checked.push(await checkOne({ role: 'second', algorithm: SECOND_KEY_ALGORITHM, publicKey: secondKey, signature: second.signature, keyFingerprint: second.key_fingerprint }, payload, distrust));
+  facts.signatures = checked;
+  // One supplied key cannot vouch for a record that two keys signed: a wrong first signature still says so, a right one is not the whole answer.
+  if (!issuer && checked[1]?.detail === 'key') {
+    if (checked[0].result === 'wrong') return out('invalid', 'Signature does not verify', { ...facts, code: 'wrong-signature' });
+    return out('unchecked', 'It carries two signatures and only one key was supplied, so the second signature was not checked', { ...facts, code: 'second-key-needed' });
   }
-
-  let genuine;
-  try {
-    genuine = await verifyEd25519(issuerPublicKey, a.signature, attestationSigningPayload(a));
-  } catch (e) {
-    return out('invalid', `Signature could not be checked: ${e.message}`, facts);
-  }
-  if (!genuine) return out('invalid', 'Signature does not verify', facts);
+  const v = overall(checked, context);
+  if (v.status !== 'valid') return out(v.status, v.reason, { ...facts, code: issuer?.historyRuntime && v.code === 'history-unusable' ? 'runtime' : v.code });
+  Object.assign(facts, { signedBy: v.signedBy, earlierKey: v.earlierKey, stolenLater: v.stolenLater });
 
   // Only now are the dates meaningful: an attacker can write any date, so a
   // forged attestation must read as forged, never as merely expired.
@@ -1204,17 +1839,16 @@ async function verifyAttestation(attestation, options = {}) {
  * @param {string} issuerId        issuer.provenance_id of the attestation
  * @param {string} attestationId   id of the attestation
  * @param {string} signatureBase64
+ * @param {object} [options]  For an agent with a second key: { secondPublicKey, secondSignature,
+ *        distrust }. Both signatures must then be right. Throws SecondKeyUnavailable when this
+ *        computer cannot check the second one.
  * @returns {Promise<boolean>}
  */
-async function verifyAttestationWithdrawal(issuerPublicKey, issuerId, attestationId, signatureBase64) {
-  try {
-    return await verifyEd25519(issuerPublicKey, signatureBase64, attestationWithdrawalPayload(issuerId, attestationId));
-  } catch {
-    return false;
-  }
+async function verifyAttestationWithdrawal(issuerPublicKey, issuerId, attestationId, signatureBase64, options) {
+  return bothVerify(issuerPublicKey, signatureBase64, () => attestationWithdrawalPayload(issuerId, attestationId), options);
 }
 
-const NOTICE_VERSIONS = new Set(['0.1', '0.2']);
+const NOTICE_VERSIONS = new Set(['0.1', '0.2', '0.3']);
 const NOTICE_EVENTS = new Set(['declaration-published', 'release', 'key-rotation', 'incident']);
 
 /**
@@ -1232,18 +1866,27 @@ const NOTICE_EVENTS = new Set(['declaration-published', 'release', 'key-rotation
  * @param {object} notice
  * @param {object} options
  * @param {string} options.publicKey  Base64 SPKI DER key of the agent (the old key, for a rotation)
+ * @param {string} [options.secondPublicKey]  Its second key, once you have accepted one: a notice
+ *        without a second signature is then 'invalid', whatever its format
+ * @param {string[]} [options.distrust]       Signature methods you no longer rely on
  * @returns {Promise<{
  *   status: 'valid'|'invalid'|'unchecked',
  *   valid: boolean,
  *   reason: string | null,
  *   event: string | null,
  *   provenanceId: string | null,
- *   newKeyFingerprint: string | null
+ *   newKeyFingerprint: string | null,
+ *   newSecondKeyFingerprint: string | null
  * }>}
  */
 async function verifyNotice(notice, options = {}) {
+  const distrust = distrustSet(options.distrust);
   const out = (status, reason, extra = {}) => ({
-    status, valid: status === 'valid', reason, event: null, provenanceId: null, newKeyFingerprint: null, ...extra,
+    status, valid: status === 'valid', code: status === 'invalid' ? 'malformed' : status === 'unchecked' ? 'no-key' : 'ok', reason,
+    event: null, provenanceId: null, signatures: [], signedBy: null, keyFingerprint: null, secondFingerprint: null,
+    newKeyFingerprint: null, newSecondKeyFingerprint: null, ...extra,
+    // Who signed is said only of a notice that holds.
+    ...(status === 'valid' ? {} : { signedBy: null, keyFingerprint: null, secondFingerprint: null }),
   });
   if (notice === null || typeof notice !== 'object' || Array.isArray(notice)) {
     return out('invalid', 'Notice must be a parsed object');
@@ -1254,8 +1897,11 @@ async function verifyNotice(notice, options = {}) {
     provenanceId: typeof n.provenance_id === 'string' ? n.provenance_id : null,
   };
   if (!NOTICE_VERSIONS.has(n.notice)) {
-    return out('unchecked', `Notice version ${n.notice ?? '(missing)'} is not known to this verifier`, facts);
+    return out('unchecked', isNewer(n.notice, [...NOTICE_VERSIONS])
+      ? `Could not be checked: notice version ${n.notice} is newer than this verifier. ${UPDATE}`
+      : `Notice version ${n.notice ?? '(missing)'} is not known to this verifier`, { ...facts, code: 'newer-format' });
   }
+  const two = n.notice === '0.3';
 
   const missing = [];
   if (typeof n.id !== 'string' || !n.id) missing.push('id');
@@ -1264,31 +1910,46 @@ async function verifyNotice(notice, options = {}) {
   if (typeof n.key_fingerprint !== 'string') missing.push('key_fingerprint');
   if (parseTime(n.issued_at) === null) missing.push('issued_at');
   if (!n.claims || typeof n.claims !== 'object' || Array.isArray(n.claims)) missing.push('claims');
-  if (typeof n.signature !== 'string' || !n.signature) missing.push('signature');
+  if ((typeof n.signature !== 'string' || !n.signature) && !(two && distrust.has(ALGORITHM))) missing.push('signature');
+  const second = two ? readSecondSignature(n.second_signature) : n.second_signature === undefined ? null : 'second_signature (format 0.3 only)';
+  if (typeof second === 'string') missing.push(second);
   if (facts.event === 'key-rotation' && typeof n.claims?.new_public_key !== 'string') missing.push('claims.new_public_key');
+  // Dropping a second key is said out loud, never left to be inferred from silence.
+  if (facts.event === 'key-rotation' && two && n.claims?.new_second_key === undefined) missing.push('claims.new_second_key (null when there is none)');
   if (missing.length) return out('invalid', `Missing or malformed: ${missing.join(', ')}`, facts);
 
-  const { publicKey } = options;
+  const { publicKey, secondPublicKey = null } = options;
   if (typeof publicKey !== 'string' || !publicKey) {
     return out('unchecked', 'No public key supplied — the signature was not checked', facts);
   }
-  let fingerprint;
+  let fingerprint, secondFingerprint = null;
   try {
     fingerprint = await keyFingerprint(publicKey);
+    if (secondPublicKey) { secondPublicKeyBytes(secondPublicKey); secondFingerprint = await keyFingerprint(secondPublicKey); }
   } catch {
     return out('unchecked', 'Public key is not valid base64', facts);
   }
-  if (fingerprint !== n.key_fingerprint) {
-    return out('invalid', 'Notice names a different signing key than the one supplied', facts);
+  if (fingerprint !== n.key_fingerprint || (second && secondPublicKey && second.key_fingerprint !== secondFingerprint)) {
+    return out('invalid', 'Notice names a different signing key than the one supplied', { ...facts, code: 'key-not-issuers' });
   }
 
-  let genuine;
-  try {
-    genuine = await verifyEd25519(publicKey, n.signature, noticeSigningPayload(n));
-  } catch (e) {
-    return out('invalid', `Signature could not be checked: ${e.message}`, facts);
+  let payload;
+  try { payload = noticeSigningPayload(n); } catch (e) { return out('invalid', `Signature could not be checked: ${e.message}`, facts); }
+  const algorithm = algorithmOf(publicKey) === SECOND_KEY_ALGORITHM && two && distrust.has(ALGORITHM) ? SECOND_KEY_ALGORITHM : ALGORITHM;
+  const checked = [await checkOne({ role: 'first', algorithm, publicKey, signature: n.signature, keyFingerprint: fingerprint }, payload, distrust)];
+  if (second || secondPublicKey) {
+    checked.push(await checkOne({ role: 'second', algorithm: SECOND_KEY_ALGORITHM, publicKey: secondPublicKey, signature: second?.signature, keyFingerprint: secondFingerprint ?? second.key_fingerprint }, payload, distrust));
   }
-  if (!genuine) return out('invalid', 'Signature does not verify', facts);
+  facts.signatures = checked;
+  if (checked[1]?.detail === 'key') {
+    if (checked[0].result === 'wrong') return out('invalid', 'Signature does not verify', { ...facts, code: 'wrong-signature' });
+    return out('unchecked', 'It carries two signatures and only one key was supplied, so the second signature was not checked', { ...facts, code: 'second-key-needed' });
+  }
+  const v = overall(checked, { distrust, noun: 'notice', secondRequired: Boolean(secondPublicKey) });
+  if (v.status !== 'valid') {
+    return out(v.status, v.code === 'second-missing' ? 'The agent has two keys and only one of them signed this notice' : v.reason, { ...facts, code: v.code });
+  }
+  Object.assign(facts, { signedBy: v.signedBy, keyFingerprint: fingerprint, secondFingerprint });
 
   if (facts.event === 'key-rotation') {
     let newKeyFingerprint;
@@ -1300,9 +1961,43 @@ async function verifyNotice(notice, options = {}) {
     if (n.claims.new_key_fingerprint && n.claims.new_key_fingerprint !== newKeyFingerprint) {
       return out('invalid', 'claims.new_key_fingerprint does not match claims.new_public_key', facts);
     }
-    return out('valid', null, { ...facts, newKeyFingerprint });
+    // A rotation to something that is not a key would leave the agent unable to sign ever again.
+    if (!(await isEd25519PublicKey(n.claims.new_public_key))) {
+      return out('invalid', 'claims.new_public_key is not an Ed25519 public key, so nothing could be signed with it', facts);
+    }
+    if (!two) return out('valid', null, { ...facts, newKeyFingerprint });
+    const why = await checkNewKeys(n, { payload, old: [fingerprint, secondFingerprint], newKeyFingerprint });
+    if (why.problem) return out(why.status, why.problem, { ...facts, code: why.code });
+    return out('valid', null, { ...facts, newKeyFingerprint, newSecondKeyFingerprint: why.newSecondKeyFingerprint });
   }
   return out('valid', null, facts);
+}
+
+/** Format 0.3: every key that was not there before shows that somebody holds it, by signing the same notice. */
+async function checkNewKeys(n, { payload, old, newKeyFingerprint }) {
+  const bad = (problem, code = 'malformed', status = 'invalid') => ({ problem, code, status });
+  const s = n.claims.new_second_key;
+  let newSecondKeyFingerprint = null;
+  if (s !== null) {
+    if (typeof s !== 'object' || Array.isArray(s) || s.algorithm !== SECOND_KEY_ALGORITHM) return bad('claims.new_second_key is malformed');
+    try { secondPublicKeyBytes(s.public_key); newSecondKeyFingerprint = await keyFingerprint(s.public_key); } catch { return bad('claims.new_second_key is not a valid ML-DSA-65 key'); }
+  }
+  const proofs = n.claims.new_key_proofs ?? [];
+  if (!Array.isArray(proofs)) return bad('claims.new_key_proofs is malformed');
+  const fresh = [
+    { fp: newKeyFingerprint, algorithm: ALGORITHM, publicKey: n.claims.new_public_key },
+    ...(newSecondKeyFingerprint ? [{ fp: newSecondKeyFingerprint, algorithm: SECOND_KEY_ALGORITHM, publicKey: s.public_key }] : []),
+  ].filter((k) => !old.includes(k.fp));
+  if (proofs.length !== fresh.length) return bad('claims.new_key_proofs must hold one signature by each new key, and no other', 'new-key-proof');
+  for (const k of fresh) {
+    const proof = proofs.find((p) => p?.key_fingerprint === k.fp && p?.algorithm === k.algorithm);
+    if (!proof || typeof proof.signature !== 'string') return bad('A new key has not signed the notice that introduces it', 'new-key-proof');
+    // Asked of a distrusted method too: this shows that the key works, not that anybody is trusted.
+    const r = await checkOne({ role: 'new', algorithm: k.algorithm, publicKey: k.publicKey, signature: proof.signature }, payload, new Set());
+    if (r.detail === 'runtime') return bad(new SecondKeyUnavailable('check').message, 'runtime', 'unchecked');
+    if (r.result !== 'verified') return bad('A new key\'s signature on the notice that introduces it does not verify', 'new-key-proof');
+  }
+  return { problem: null, newSecondKeyFingerprint };
 }
 
 /**
@@ -1361,16 +2056,17 @@ function checkInteropLinks(declaration) {
  * from the operating organisation.
  *
  * @param {object} notice  A declaration-published notice carrying claims.declaration
- * @returns {Promise<{ valid: boolean, reason: string | null, declaration: object | null }>}
+ * @param {{ distrust?: string[] }} [options]
+ * @returns {Promise<{ valid: boolean, status: 'valid'|'invalid'|'unchecked', reason: string | null, declaration: object | null }>}
  */
-async function openDeliveredDeclaration(notice) {
-  const fail = (reason) => ({ valid: false, reason, declaration: null });
+async function openDeliveredDeclaration(notice, { distrust } = {}) {
+  const fail = (reason) => ({ valid: false, status: 'invalid', reason, declaration: null });
   if (notice?.event !== 'declaration-published') return fail('Not a declaration-published notice');
   const declaration = notice?.claims?.declaration;
   if (!declaration || typeof declaration !== 'object') return fail('Notice does not carry a declaration');
 
-  const v = await verifyDeclaration(declaration);
-  if (!v.valid) return fail(`Delivered declaration did not verify: ${v.reason}`);
+  const v = await verifyDeclaration(declaration, { distrust });
+  if (!v.valid) return { ...fail(`Delivered declaration did not verify: ${v.reason}`), status: v.status };
   if (v.coverage !== 'declaration') return fail('Delivered declaration must be spec 0.2, signed in full');
   if (v.provenanceId !== notice.provenance_id) return fail('Notice and declaration name different agents');
 
@@ -1382,9 +2078,9 @@ async function openDeliveredDeclaration(notice) {
   }
   if (digest !== notice.claims.declaration_digest) return fail('Delivered declaration does not match the digest the notice names');
 
-  const n = await verifyNotice(notice, { publicKey: v.publicKey });
-  if (!n.valid) return fail(`Notice ${n.status}: ${n.reason}`);
-  return { valid: true, reason: null, declaration };
+  const n = await verifyNotice(notice, { publicKey: v.publicKey, secondPublicKey: v.secondPublicKey, distrust });
+  if (!n.valid) return { ...fail(`Notice ${n.status}: ${n.reason}`), status: n.status };
+  return { valid: true, status: 'valid', reason: null, declaration };
 }
 
 // ---------------------------------------------------------------- pins (0.3)
@@ -1487,4 +2183,4 @@ function readIndex(index, { fetchedFrom } = {}) {
 
 };
 ;
-//# sourceMappingURL=570.index.js.map
+//# sourceMappingURL=904.index.js.map
