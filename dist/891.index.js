@@ -689,7 +689,7 @@ const METHODS = {
 const SECOND_KEY_ALGORITHMS = Object.keys(METHODS).filter((m) => METHODS[m].role === 'second');
 
 /** What a new second key is made with. The one place that decides it: everything that reads accepts every row above. */
-const SECOND_KEY_ALGORITHM = 'ml-dsa-65';
+const SECOND_KEY_ALGORITHM = 'ml-dsa-87';
 
 const isSecondMethod = (m) => SECOND_KEY_ALGORITHMS.includes(m);
 
