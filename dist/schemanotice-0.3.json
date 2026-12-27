@@ -315,7 +315,7 @@
             "properties": {
               "new_public_key": {
                 "type": "string",
-                "description": "The first key from now on; the present one when only the second key changes."
+                "description": "The first key from now on; the present one when only the second key changes. An ML-DSA key here is the only key, and new_second_key is null."
               },
               "new_key_fingerprint": {
                 "type": "string",

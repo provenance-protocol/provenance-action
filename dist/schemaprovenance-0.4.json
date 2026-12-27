@@ -12,7 +12,7 @@
   "properties": {
     "provenance": {
       "type": "string",
-      "description": "Spec version. 0.4 adds an optional second key; like 0.2 and 0.3 it signs the whole declaration.",
+      "description": "Spec version. 0.4 adds ML-DSA, as an optional second key or as the only one; like 0.2 and 0.3 it signs the whole declaration.",
       "enum": [
         "0.4"
       ]
@@ -196,11 +196,11 @@
             "ml-dsa-65",
             "ml-dsa-87"
           ],
-          "description": "The first key's method: ed25519. An ML-DSA key alone is accepted only by a checker that no longer relies on ed25519."
+          "description": "The method of the first key: ed25519, or an ML-DSA method when it is the only key."
         },
         "second_key": {
           "type": "object",
-          "description": "A second key of another kind. Optional; once present, both signatures must check out.",
+          "description": "An ML-DSA key beside an Ed25519 first key. Optional; once present, both signatures must check out.",
           "required": [
             "algorithm",
             "public_key"
@@ -274,7 +274,29 @@
       "required": [
         "public_key"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "algorithm": {
+                "enum": [
+                  "ml-dsa-65",
+                  "ml-dsa-87"
+                ]
+              }
+            },
+            "required": [
+              "algorithm"
+            ]
+          },
+          "then": {
+            "properties": {
+              "second_key": false
+            }
+          }
+        }
+      ]
     },
     "ajp": {
       "type": "object",

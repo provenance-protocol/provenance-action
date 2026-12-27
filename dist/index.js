@@ -31843,6 +31843,9 @@ const yaml = __nccwpck_require__(4281);
 // (0.3 adds pinned dependencies, 0.4 a second key); 0.1 signs only the identity, leaving
 // capabilities and constraints unprotected.
 const KNOWN_SPEC_VERSIONS = ['0.1', '0.2', '0.3', '0.4'];
+// The signature methods of that spec: Ed25519 (0.1 on) and ML-DSA (0.4).
+const KNOWN_METHODS = ['ed25519', 'ml-dsa-65', 'ml-dsa-87'];
+const nameOf = (algorithm) => (algorithm === 'ed25519' ? 'Ed25519' : algorithm.toUpperCase());
 
 // Standard vocabulary, read from the standard itself so the two cannot drift.
 // See SPEC.md, Capability Vocabulary, in provenance-protocol.
@@ -31963,9 +31966,9 @@ function validateProvenanceYml(content) {
         errors.push('Field "identity.public_key" is required when identity is specified');
       }
       if (!parsed.identity.algorithm) {
-        warnings.push('Recommended field missing: identity.algorithm (expected: ed25519)');
-      } else if (parsed.identity.algorithm !== 'ed25519') {
-        warnings.push(`identity.algorithm "${parsed.identity.algorithm}" is non-standard. Expected: ed25519`);
+        warnings.push(`Recommended field missing: identity.algorithm (one of ${KNOWN_METHODS.join(', ')})`);
+      } else if (!KNOWN_METHODS.includes(parsed.identity.algorithm)) {
+        warnings.push(`identity.algorithm "${parsed.identity.algorithm}" is not known to this action. It knows ${KNOWN_METHODS.join(', ')}`);
       }
       if (!parsed.identity.signature) {
         warnings.push(
@@ -32023,8 +32026,8 @@ async function verifyIdentity(parsed, { checkRepository, requireSignature }) {
       );
     } else {
       notes.push(result.signedBy === 'both'
-        ? 'both signatures verify and cover the whole declaration'
-        : 'identity.signature verifies and covers the whole declaration');
+        ? `both signatures verify and cover the whole declaration (${result.signatures.map((x) => nameOf(x.algorithm)).join(' and ')})`
+        : `identity.signature verifies and covers the whole declaration (${nameOf(result.signatures[0].algorithm)})`);
     }
   }
 
@@ -32071,6 +32074,9 @@ async function releaseNotice(parsed, privateKey) {
     return { error: 'a release notice needs provenance_id and identity.public_key in the declaration' };
   }
 
+  if (parsed.identity.algorithm !== 'ed25519' && KNOWN_METHODS.includes(parsed.identity.algorithm)) {
+    return { error: `this passport's key is ${nameOf(parsed.identity.algorithm)}, and this version of the action signs release notices with Ed25519 only. No notice was issued. Use a later version, or remove release-private-key` };
+  }
   let derived;
   try {
     const priv = createPrivateKey({ key: Buffer.from(privateKey, 'base64'), format: 'der', type: 'pkcs8' });

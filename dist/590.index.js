@@ -9413,10 +9413,7 @@ function generateProvenanceKeyPair() {
  *   });
  */
 function signChallenge(privateKeyBase64, provenanceId, nonce) {
-  const keyBuffer = Buffer.from(privateKeyBase64, 'base64');
-  const privateKey = createPrivateKey({ key: keyBuffer, format: 'der', type: 'pkcs8' });
-  const message = Buffer.from(`${provenanceId}:${nonce}`, 'utf8');
-  return sign(null, message, privateKey).toString('base64');
+  return signLegacy(privateKeyBase64, `${provenanceId}:${nonce}`, nonce === 'REVOKE' ? 'signAgentRevocation' : 'signAgentChallenge');
 }
 
 /**
@@ -9436,7 +9433,7 @@ function signRevocation(privateKeyBase64, provenanceId) {
 }
 
 /**
- * Generate a second key: ML-DSA (FIPS 204), used beside the first one, never instead of it.
+ * Generate an ML-DSA key (FIPS 204). It is meant as a second key beside an Ed25519 one; it can also be the only key.
  * Needs Node 24.6 or later; throws SecondKeyUnavailable otherwise.
  *
  * @param {'ml-dsa-65'|'ml-dsa-87'} [algorithm]  Leave it out for the one new keys are made with
@@ -9473,13 +9470,15 @@ function publicKeyOf(privateKeyBase64) {
   return { algorithm, publicKey, fingerprint: createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex') };
 }
 
-/** Both keys, each checked to be of the kind its place needs. The second may be absent. */
+/**
+ * One key of either method, or two: Ed25519 first and ML-DSA second. `newer`: an ML-DSA key signs, so the document must be
+ * of the format that has them.
+ */
 function pair({ firstPrivateKey, secondPrivateKey }) {
-  const first = publicKeyOf(firstPrivateKey);
-  if (first.algorithm !== 'ed25519') throw new Error('The first key must be an Ed25519 key');
-  const second = secondPrivateKey ? publicKeyOf(secondPrivateKey) : null;
+  const first = publicKeyOf(firstPrivateKey), second = secondPrivateKey ? publicKeyOf(secondPrivateKey) : null;
+  if (second && first.algorithm !== 'ed25519') throw new Error('With two keys, the first is Ed25519 and the second is ML-DSA');
   if (second && !isSecondMethod(second.algorithm)) throw new Error('The second key must be an ML-DSA key');
-  return { first, second };
+  return { first, second, newer: Boolean(second) || isSecondMethod(first.algorithm) };
 }
 const omit = (o, ...keys) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
 const secondSignature = (second) => ({ algorithm: second.algorithm, key_fingerprint: second.fingerprint });
@@ -9487,7 +9486,7 @@ const secondSignature = (second) => ({ algorithm: second.algorithm, key_fingerpr
 /**
  * Sign a whole declaration with every key it has, and return it signed.
  *
- * With a second key the result is spec 0.4 and names both keys; without one it
+ * With an ML-DSA key, second or only, the result is spec 0.4; with Ed25519 alone it
  * keeps its version. The input is not changed.
  *
  * @param {{ firstPrivateKey: string, secondPrivateKey?: string|null }} keys
@@ -9495,11 +9494,11 @@ const secondSignature = (second) => ({ algorithm: second.algorithm, key_fingerpr
  * @returns {object}
  */
 function signDeclarationWith(keys, declaration) {
-  const { first, second } = pair(keys);
-  const identity = { ...omit(declaration.identity ?? {}, 'signature', 'second_key'), public_key: first.publicKey, algorithm: 'ed25519' };
+  const { first, second, newer } = pair(keys);
+  const identity = { ...omit(declaration.identity ?? {}, 'signature', 'second_key'), public_key: first.publicKey, algorithm: first.algorithm };
   if (!second) {
     if (declaration.identity?.second_key) throw new Error('This declaration names a second key, so both keys must sign it');
-    const d = { ...declaration, identity };
+    const d = { ...declaration, ...(newer ? { provenance: '0.4' } : {}), identity };
     return { ...d, identity: { ...identity, signature: _sign(keys.firstPrivateKey, declarationSigningPayload(d)) } };
   }
   const d = { ...declaration, provenance: '0.4', identity: { ...identity, second_key: { algorithm: second.algorithm, public_key: second.publicKey } } };
@@ -9509,21 +9508,21 @@ function signDeclarationWith(keys, declaration) {
 
 /**
  * Sign an attestation with every key the issuer has, and return it signed.
- * With a second key it becomes format 0.2. `issuer.key_fingerprint` is filled in.
+ * With an ML-DSA key, second or only, it becomes format 0.2. `issuer.key_fingerprint` is filled in.
  *
  * @param {{ firstPrivateKey: string, secondPrivateKey?: string|null }} keys
  * @param {object} attestation
  * @returns {object}
  */
 function signAttestationWith(keys, attestation) {
-  const { first, second } = pair(keys);
-  const a = { ...omit(attestation, 'signature', 'second_signature'), ...(second ? { attestation: '0.2', second_signature: secondSignature(second) } : {}), issuer: { ...attestation.issuer, key_fingerprint: first.fingerprint } };
+  const { first, second, newer } = pair(keys);
+  const a = { ...omit(attestation, 'signature', 'second_signature'), ...(newer ? { attestation: '0.2' } : {}), ...(second ? { second_signature: secondSignature(second) } : {}), issuer: { ...attestation.issuer, key_fingerprint: first.fingerprint } };
   return finish(keys, a, attestationSigningPayload(a), second);
 }
 
 /**
- * Sign a notice with every key the agent has, and return it signed. With a
- * second key it becomes format 0.3. For a rotation, `keys` are the OLD keys and
+ * Sign a notice with every key the agent has, and return it signed. With an
+ * ML-DSA key, second or only, it becomes format 0.3. For a rotation, `keys` are the OLD keys and
  * `newKeys` the private halves of the keys that were not there before: each
  * signs too, to show that it works.
  *
@@ -9533,8 +9532,8 @@ function signAttestationWith(keys, attestation) {
  * @returns {object}
  */
 function signNoticeWith(keys, notice, newKeys = []) {
-  const { first, second } = pair(keys);
-  const n = { ...omit(notice, 'signature', 'second_signature'), ...(second || newKeys.length ? { notice: '0.3' } : {}), ...(second ? { second_signature: secondSignature(second) } : {}), key_fingerprint: first.fingerprint };
+  const { first, second, newer } = pair(keys);
+  const n = { ...omit(notice, 'signature', 'second_signature'), ...(newer || newKeys.length ? { notice: '0.3' } : {}), ...(second ? { second_signature: secondSignature(second) } : {}), key_fingerprint: first.fingerprint };
   if (newKeys.length) {
     const fresh = newKeys.map((k) => ({ key: k, ...publicKeyOf(k) }));
     n.claims = { ...notice.claims, new_key_proofs: fresh.map((k) => ({ algorithm: k.algorithm, key_fingerprint: k.fingerprint })) };
@@ -9563,6 +9562,19 @@ function finish(keys, document, payload, second) {
     signature: _sign(keys.firstPrivateKey, payload),
     ...(second ? { second_signature: { ...document.second_signature, signature: _sign(keys.secondPrivateKey, payload) } } : {}),
   };
+}
+
+/** The 0.1 texts. Whoever still reads them knows Ed25519 only, so an ML-DSA key is refused. */
+function signLegacy(privateKeyBase64, message, instead) {
+  const method = secondPrivateKeyMethod(Buffer.from(privateKeyBase64, 'base64'));
+  if (method) throw new Error(`This 0.1 text is signed with Ed25519 only, and the key is ${METHODS[method].name}. Nothing was signed. Use ${instead}.`);
+  return _sign(privateKeyBase64, message);
+}
+
+/** An ML-DSA key signs only in a format that has them: in an older one, every reader would call the result invalid. */
+function needsFormat(privateKeyBase64, version, wanted, instead) {
+  const method = (0,_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .secondPrivateKeyMethod */ .Q6)(Buffer.from(privateKeyBase64, 'base64'));
+  if (method && version !== wanted) throw new Error(`An ${_mldsa_js__WEBPACK_IMPORTED_MODULE_2__/* .METHODS */ .J8[method].name} key signs these from format ${wanted} on, and this one says ${JSON.stringify(version ?? null)}. Nothing was signed. ${instead} sets the format itself.`);
 }
 
 function _sign(privateKeyBase64, message) {
@@ -9623,6 +9635,7 @@ function signAgentRevocation(privateKeyBase64, provenanceId) {
  * @returns {string}                 Base64 signature — put it in identity.signature
  */
 function signDeclaration(privateKeyBase64, declaration) {
+  needsFormat(privateKeyBase64, declaration?.provenance, '0.4', 'signDeclarationWith');
   return _sign(privateKeyBase64, declarationSigningPayload(declaration));
 }
 
@@ -9655,10 +9668,7 @@ function signDeclaration(privateKeyBase64, declaration) {
  *   console.log(`  signature: "${signature}"`);
  */
 function signForProvenance(privateKeyBase64, provenanceId, publicKeyBase64) {
-  const keyBuffer = Buffer.from(privateKeyBase64, 'base64');
-  const privateKey = createPrivateKey({ key: keyBuffer, format: 'der', type: 'pkcs8' });
-  const message = Buffer.from(`${provenanceId}:${publicKeyBase64}`, 'utf8');
-  return sign(null, message, privateKey).toString('base64');
+  return signLegacy(privateKeyBase64, `${provenanceId}:${publicKeyBase64}`, 'signDeclarationWith');
 }
 
 /**
@@ -9673,6 +9683,7 @@ function signForProvenance(privateKeyBase64, provenanceId, publicKeyBase64) {
  * @returns {string}                 Base64 signature — put it in `signature`
  */
 function signAttestation(privateKeyBase64, attestation) {
+  needsFormat(privateKeyBase64, attestation?.attestation, '0.2', 'signAttestationWith');
   return _sign(privateKeyBase64, attestationSigningPayload(attestation));
 }
 
@@ -9702,6 +9713,7 @@ function signAttestationWithdrawal(privateKeyBase64, issuerId, attestationId) {
  * @returns {string}        Base64 signature — put it in `signature`
  */
 function signNotice(privateKeyBase64, notice) {
+  needsFormat(privateKeyBase64, notice?.notice, '0.3', 'signNoticeWith');
   return _sign(privateKeyBase64, (0,_canonical_js__WEBPACK_IMPORTED_MODULE_1__/* .noticeSigningPayload */ .MI)(notice));
 }
 
